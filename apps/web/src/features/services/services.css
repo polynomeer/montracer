@@ -387,6 +387,13 @@
   stroke-width: 1.5;
   stroke-dasharray: 4 3;
 }
+.mt-chart__marker-hit {
+  stroke: transparent;
+  stroke-width: 10;
+}
+.mt-chart__marker-hit--action {
+  cursor: pointer;
+}
 .mt-deploy-strip {
   display: flex;
   flex-wrap: wrap;
