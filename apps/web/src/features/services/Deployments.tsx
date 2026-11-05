@@ -4,7 +4,7 @@
 // - "기록된 배포 없음"은 배포가 없었다는 뜻이 아니다(이벤트를 보내지 않으면 기록이 없다, 계약 6). 404는 기능 꺼짐이다.
 // - commit은 글자 그대로 보인다. 저장소 URL을 모르므로 링크를 만들지 않는다.
 import { Link, useSearchParams } from 'react-router';
-import { DEPLOYMENT_PAGE, MAX_DEPLOYMENT_RANGE_MS, listDeployments, type Deployment, type DeploymentQuery } from '../../api/deployments.ts';
+import { DEPLOYMENT_PAGE, listDeployments, type Deployment, type DeploymentQuery } from '../../api/deployments.ts';
 import type { ServiceItem } from '../../api/types.ts';
 import { useSearchPages } from '../../api/useSearchPages.ts';
 import { useRemote } from '../../api/useRemote.ts';
@@ -15,6 +15,24 @@ import type { ChartMarker } from './MetricChart.tsx';
 
 /** 전후 비교 폭: 배포 앞뒤 1시간(요청량·오류율·p95 변화를 한 화면에서 볼 수 있는 폭, 시작값). */
 export const AROUND_DEPLOYMENT_MS = 60 * 60_000;
+
+/** 배포 기록 보존(ADR 0076 §1). */
+export const DEPLOYMENT_RETENTION_MS = 395 * 24 * 60 * 60_000;
+/** 전후 보기가 읽는 1분 rollup 보존(ADR 0028). 그보다 오래된 범위는 차트가 비어 계측 문제처럼 보인다. */
+export const MINUTE_ROLLUP_RETENTION_MS = 90 * 24 * 60 * 60_000;
+
+/** 전후 범위가 1분 rollup 보존 안인지. 아니면 전후 보기를 열지 않고 이유를 보인다(보존 만료를 계측 문제로 안내하지 않게, 계약 6). */
+export function canCompareAround(occurredIso: string, nowMs: number): boolean {
+  return Date.parse(occurredIso) - AROUND_DEPLOYMENT_MS >= nowMs - MINUTE_ROLLUP_RETENTION_MS;
+}
+
+/** 범위 앞쪽이 배포 기록 보존 밖이면 그 경계 시각이다. 아니면 null. */
+export function retentionBoundary(fromMs: number, nowMs: number): number | null {
+  const edge = nowMs - DEPLOYMENT_RETENTION_MS;
+  return fromMs < edge ? edge : null;
+}
+
+const NOT_COMPARABLE = '1분 해상도 보존(90일) 밖이라 전후 비교 불가';
 
 /** 서비스의 배포 조회 조건. 환경 속성이 없는 서비스('')는 환경을 거르지 않는다. */
 export function deploymentQuery(svc: Pick<ServiceItem, 'name' | 'namespace' | 'environment'>, fromMs: number, toMs: number): DeploymentQuery {
@@ -32,15 +50,22 @@ export function aroundDeploymentSearch(params: URLSearchParams, occurredIso: str
   const t = Date.parse(occurredIso);
   const q = new URLSearchParams(contextOnly(params));
   q.delete('range');
-  q.delete('tab');
   q.set('from', new Date(t - AROUND_DEPLOYMENT_MS).toISOString());
   q.set('to', new Date(Math.min(t + AROUND_DEPLOYMENT_MS, nowMs + MAX_FUTURE_SKEW_MS - 60_000)).toISOString());
   return `?${q.toString()}`;
 }
 
-/** 범위 안 배포의 표시선 값 */
-export function deploymentMarkers(rows: readonly Deployment[]): ChartMarker[] {
-  return rows.map((d) => ({ tMs: Date.parse(d.occurred_at), label: `배포 ${d.version}` }));
+/** 환경 속성이 없는 서비스는 같은 이름의 모든 환경 기록을 보므로 어느 환경인지 함께 적는다. */
+const versionLabel = (d: Deployment, withEnvironment: boolean) => (withEnvironment ? `${d.version} (${d.environment})` : d.version);
+
+/** 범위 안 배포의 표시선 값. 전후 비교가 가능하면 onSelect로 그 범위를 연다(D05 §05 marker 클릭). */
+export function deploymentMarkers(rows: readonly Deployment[], withEnvironment: boolean, nowMs: number, onSelect: (d: Deployment) => void): ChartMarker[] {
+  return rows.map((d) => ({
+    id: d.id,
+    tMs: Date.parse(d.occurred_at),
+    label: `배포 ${versionLabel(d, withEnvironment)}`,
+    ...(canCompareAround(d.occurred_at, nowMs) ? { onSelect: () => onSelect(d) } : {}),
+  }));
 }
 
 /** S02 개요: RED 차트 표시선용 조회. 꺼짐(404)·권한 없음·실패는 "표시선 없음"으로 단정하지 않는다. */
@@ -50,7 +75,19 @@ export function useDeploymentMarkers(org: string, svc: ServiceItem, fromMs: numb
 }
 
 /** 개요의 "이 범위의 배포" 줄: 표시선의 키보드·낭독기 대안이자 전후 비교 진입점. */
-export function DeploymentStrip({ remote, timeZone, nowMs }: { remote: ReturnType<typeof useDeploymentMarkers>; timeZone: string; nowMs: number }) {
+export function DeploymentStrip({
+  remote,
+  timeZone,
+  nowMs,
+  fromMs,
+  withEnvironment,
+}: {
+  remote: ReturnType<typeof useDeploymentMarkers>;
+  timeZone: string;
+  nowMs: number;
+  fromMs: number;
+  withEnvironment: boolean;
+}) {
   const [params] = useSearchParams();
   if (remote.error?.status === 404) return null; // 기능 꺼짐
   if (remote.error !== null) {
@@ -61,7 +98,14 @@ export function DeploymentStrip({ remote, timeZone, nowMs }: { remote: ReturnTyp
     );
   }
   const rows = remote.data;
-  if (rows === null) return null;
+  if (rows === null) {
+    return (
+      <p className="mt-label mt-deploy-strip" role="status">
+        배포 표시 확인 중
+      </p>
+    );
+  }
+  const boundary = retentionBoundary(fromMs, nowMs);
   const tab = new URLSearchParams(params);
   tab.set('tab', 'deployments');
   return (
@@ -75,18 +119,25 @@ export function DeploymentStrip({ remote, timeZone, nowMs }: { remote: ReturnTyp
         <ul className="mt-deploy-strip__list">
           {rows.slice(0, 5).map((d) => (
             <li key={d.id}>
-              <Link to={{ search: aroundDeploymentSearch(params, d.occurred_at, nowMs) }}>
-                {formatClock(Date.parse(d.occurred_at), timeZone, true)} · <span className="mt-mono">{d.version}</span> 전후 보기
-              </Link>
+              {canCompareAround(d.occurred_at, nowMs) ? (
+                <Link to={{ search: aroundDeploymentSearch(params, d.occurred_at, nowMs) }}>
+                  {formatClock(Date.parse(d.occurred_at), timeZone, true)} · <span className="mt-mono">{versionLabel(d, withEnvironment)}</span> 전후 보기
+                </Link>
+              ) : (
+                <span>
+                  {formatClock(Date.parse(d.occurred_at), timeZone, true)} · <span className="mt-mono">{versionLabel(d, withEnvironment)}</span> · <span className="mt-muted">{NOT_COMPARABLE}</span>
+                </span>
+              )}
             </li>
           ))}
         </ul>
       )}
       {(rows.length > 5 || remote.nextCursor !== null) && (
         <Link to={{ search: `?${tab.toString()}` }}>
-          {remote.nextCursor !== null ? `최근 ${String(DEPLOYMENT_PAGE)}개 이상 — 모두 보기` : '모두 보기'}
+          {remote.nextCursor !== null ? `표시선은 최근 ${String(DEPLOYMENT_PAGE)}개까지(앞 구간 생략) — 모두 보기` : '모두 보기'}
         </Link>
       )}
+      {boundary !== null && <span className="mt-muted">{formatClock(boundary, timeZone, true)} 이전은 배포 기록 보존(395일) 밖입니다.</span>}
     </section>
   );
 }
@@ -100,6 +151,7 @@ export function DeploymentTab({
   nowMs,
   timeZone,
   refreshTick,
+  onRefresh,
 }: {
   org: string;
   svc: ServiceItem;
@@ -108,21 +160,17 @@ export function DeploymentTab({
   nowMs: number;
   timeZone: string;
   refreshTick: number;
+  onRefresh: () => void;
 }) {
   const [params] = useSearchParams();
-  const tooLong = toMs - fromMs > MAX_DEPLOYMENT_RANGE_MS;
+  // 범위 길이는 조사 context가 395일로 막는다. 나이는 막지 않으므로 보존 경계를 따로 알린다
+  const boundary = retentionBoundary(fromMs, nowMs);
+  const withEnvironment = svc.environment === '';
   const q = deploymentQuery(svc, fromMs, toMs);
-  const key = tooLong ? null : `${org}|deployments-tab|${JSON.stringify(q)}`;
-  const { state, loadMore } = useSearchPages<Deployment>(key, tooLong ? null : { range: { from: q.fromIso, to: q.toIso } }, refreshTick, (body, signal) =>
+  const key = `${org}|deployments-tab|${JSON.stringify(q)}`;
+  const { state, loadMore } = useSearchPages<Deployment>(key, { range: { from: q.fromIso, to: q.toIso } }, refreshTick, (body, signal) =>
     listDeployments(q, body.cursor ?? null, signal),
   );
-  if (tooLong) {
-    return (
-      <div className="mt-notice mt-notice--warning" role="alert">
-        배포 기록은 395일까지 보존하고 조회합니다. 시간 범위를 줄이세요.
-      </div>
-    );
-  }
   if (state.error?.status === 404) {
     return (
       <EmptyState reason="disabled" title="이 배포에서는 배포 이벤트를 쓸 수 없습니다">
@@ -144,10 +192,24 @@ export function DeploymentTab({
           기록된 배포
         </h2>
         <span className="mt-label">
-          {state.rows.length.toLocaleString('ko-KR')}개{state.nextCursor !== null ? ' 이상' : ''} · 시각 최신순 · CI가 보낸 배포 이벤트
+          {/* 불러오는 중·실패에는 개수를 말하지 않는다("0개"로 보이지 않게, 계약 6) */}
+          {(state.status === 'success' || state.rows.length > 0) && `${state.rows.length.toLocaleString('ko-KR')}개${state.nextCursor !== null ? ' 이상' : ''} · `}
+          시각 최신순 · CI가 보낸 배포 이벤트
         </span>
       </div>
-      {state.error !== null && <ErrorNotice error={state.error} lastSuccessMs={state.rows.length > 0 ? state.lastSuccessMs : null} timeZone={timeZone} onRetry={loadMore} />}
+      {boundary !== null && (
+        <div className="mt-notice mt-notice--info" role="note">
+          {formatClock(boundary, timeZone, true)} 이전은 배포 기록 보존(395일) 밖입니다. 그 앞 구간의 기록은 보이지 않습니다.
+        </div>
+      )}
+      {state.error !== null && (
+        <ErrorNotice
+          error={state.error}
+          lastSuccessMs={state.rows.length > 0 ? state.lastSuccessMs : null}
+          timeZone={timeZone}
+          onRetry={state.rows.length > 0 && state.nextCursor !== null ? loadMore : onRefresh}
+        />
+      )}
       {state.status === 'loading' ? (
         <Skeleton height={120} label="배포 기록을 불러오는 중" />
       ) : state.status === 'success' && state.rows.length === 0 ? (
@@ -173,14 +235,18 @@ export function DeploymentTab({
               {state.rows.map((d) => (
                 <tr key={d.id}>
                   <td className="mt-mono">{formatDateTime(d.occurred_at, timeZone)}</td>
-                  <td className="mt-mono">{d.version}</td>
+                  <td className="mt-mono">{versionLabel(d, false)}</td>
                   <td className="mt-mono">{d.commit ?? <span className="mt-muted">정보 없음</span>}</td>
                   <td>{d.environment}</td>
                   <td>{d.service_namespace === '' ? <span className="mt-muted">없음</span> : d.service_namespace}</td>
                   <td>
-                    <Link to={{ search: aroundDeploymentSearch(params, d.occurred_at, nowMs) }} aria-label={`${d.version} 배포 전후 RED 보기`}>
-                      전후 보기
-                    </Link>
+                    {canCompareAround(d.occurred_at, nowMs) ? (
+                      <Link to={{ search: aroundDeploymentSearch(params, d.occurred_at, nowMs) }} aria-label={`${d.version} 배포 전후 RED 보기`}>
+                        전후 보기
+                      </Link>
+                    ) : (
+                      <span className="mt-muted">{NOT_COMPARABLE}</span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -194,7 +260,7 @@ export function DeploymentTab({
             {state.loadingMore ? '불러오는 중…' : `다음 ${String(DEPLOYMENT_PAGE)}개`}
           </button>
         )}
-        <span className="mt-label">전후 보기는 배포 앞뒤 1시간의 비샘플링 metric(RED)을 엽니다. 시간이 겹친다고 원인이라는 뜻은 아닙니다.</span>
+        <span className="mt-label">전후 보기는 배포 앞뒤 1시간(최근 배포는 지금까지)의 비샘플링 metric(RED)을 엽니다. 시간이 겹친다고 원인이라는 뜻은 아닙니다.</span>
       </div>
     </section>
   );

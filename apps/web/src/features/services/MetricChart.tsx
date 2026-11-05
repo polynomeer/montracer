@@ -11,8 +11,11 @@ const H = 120;
 
 /** 표시선(배포 시각 등). 값이 아니라 시각만 표시한다(ADR 0076). */
 export interface ChartMarker {
+  id: string;
   tMs: number;
   label: string;
+  /** 있으면 선을 눌러 그 시각의 맥락으로 간다. 키보드·낭독기 대안은 차트 밖 목록이 맡는다 */
+  onSelect?: () => void;
 }
 
 export interface MetricChartProps {
@@ -24,9 +27,11 @@ export interface MetricChartProps {
   toMs: number;
   timeZone: string;
   markers?: readonly ChartMarker[];
+  /** 표시선이 잘렸다(앞 구간 생략) */
+  markersTruncated?: boolean;
 }
 
-export function MetricChart({ title, points, format, unit, fromMs, toMs, timeZone, markers = [] }: MetricChartProps) {
+export function MetricChart({ title, points, format, unit, fromMs, toMs, timeZone, markers = [], markersTruncated = false }: MetricChartProps) {
   const tableId = useId();
   const span = Math.max(toMs - fromMs, 1);
   const values = points.flatMap((p) => (p.value === null ? [] : [p.value]));
@@ -51,12 +56,13 @@ export function MetricChart({ title, points, format, unit, fromMs, toMs, timeZon
   const nullCount = points.filter((p) => p.value === null).length;
   const visibleMarkers = markers.filter((m) => m.tMs >= fromMs && m.tMs <= toMs);
   const last = [...points].reverse().find((p) => p.value !== null);
+  const markerText = visibleMarkers.length > 0 ? `, 배포 표시 ${String(visibleMarkers.length)}개${markersTruncated ? ' 이상' : ''}` : '';
   const summary =
     values.length === 0
-      ? `${title}: 표시할 값이 없습니다`
+      ? `${title}: 표시할 값이 없습니다${markerText}`
       : `${title}: 최근 ${format(last?.value ?? 0)}${unit}, 최대 ${format(Math.max(...values))}${unit}` +
         (nullCount > 0 ? `, 값 없는 step ${String(nullCount)}개` : '') +
-        (visibleMarkers.length > 0 ? `, 배포 표시 ${String(visibleMarkers.length)}개` : '');
+        markerText;
   const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => fromMs + f * span);
 
   return (
@@ -83,9 +89,22 @@ export function MetricChart({ title, points, format, unit, fromMs, toMs, timeZon
           ),
         )}
         {visibleMarkers.map((m) => (
-          <line key={`m-${String(m.tMs)}-${m.label}`} x1={x(m.tMs)} x2={x(m.tMs)} y1="0" y2={H} className="mt-chart__marker" vectorEffect="non-scaling-stroke" data-marker={m.label}>
-            <title>{`${m.label} · ${formatClock(m.tMs, timeZone, true)}`}</title>
-          </line>
+          <g key={m.id}>
+            <line x1={x(m.tMs)} x2={x(m.tMs)} y1="0" y2={H} className="mt-chart__marker" vectorEffect="non-scaling-stroke" data-marker={m.label} />
+            {/* 눌러서 고르기 쉽게 투명한 두꺼운 선을 겹친다 */}
+            <line
+              x1={x(m.tMs)}
+              x2={x(m.tMs)}
+              y1="0"
+              y2={H}
+              className={m.onSelect === undefined ? 'mt-chart__marker-hit' : 'mt-chart__marker-hit mt-chart__marker-hit--action'}
+              vectorEffect="non-scaling-stroke"
+              data-marker-hit={m.label}
+              {...(m.onSelect === undefined ? {} : { onClick: m.onSelect })}
+            >
+              <title>{`${m.label} · ${formatClock(m.tMs, timeZone, true)}${m.onSelect === undefined ? '' : ' · 눌러서 전후 보기'}`}</title>
+            </line>
+          </g>
         ))}
         {points
           .filter((p) => p.value !== null && p.partial)

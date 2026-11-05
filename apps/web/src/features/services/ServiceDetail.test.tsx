@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { RouterProvider, createMemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -528,101 +528,167 @@ describe('shareText', () => {
     expect(shareText(0)).toBe('0%');
     expect(shareText(0.426)).toBe('43%');
   });
+});
 
-  describe('배포 이벤트 (ADR 0076)', () => {
-    const dep = (n: number, extra: Record<string, unknown> = {}) => ({
-      id: `0c6c2b4e-6f4f-4a52-9a0f-6f6f2b1f000${String(n)}`,
-      service_namespace: 'shop',
-      service_name: 'checkout',
-      environment: 'prod',
-      version: `1.4.${String(n)}`,
-      commit: '3f9c2ab1d4e5',
-      occurred_at: new Date(NOW - n * 10 * 60_000).toISOString(),
-      recorded_at: new Date(NOW - n * 10 * 60_000).toISOString(),
-      source: 'api',
-      ...extra,
-    });
-    const withDeployments = (status: number, body: unknown) => {
-      const base = handler;
-      handler = (url, init) => (url.includes('/api/v1/deployments') ? json(status, body) : base(url, init));
+describe('ServiceDetail 배포 이벤트 (ADR 0076)', () => {
+  const dep = (n: number, extra: Record<string, unknown> = {}) => ({
+    id: `0c6c2b4e-6f4f-4a52-9a0f-6f6f2b1f${String(n).padStart(4, '0')}`,
+    service_namespace: 'shop',
+    service_name: 'checkout',
+    environment: 'prod',
+    version: `1.4.${String(n)}`,
+    commit: '3f9c2ab1d4e5',
+    occurred_at: new Date(NOW - n * 10 * 60_000).toISOString(),
+    recorded_at: new Date(NOW - n * 10 * 60_000).toISOString(),
+    source: 'api',
+    ...extra,
+  });
+  const withDeployments = (status: number, body: unknown) => {
+    const base = handler;
+    handler = (url, init) => (url.includes('/api/v1/deployments') ? json(status, body) : base(url, init));
+  };
+  const depCalls = () => vi.mocked(fetch).mock.calls.map(([u]) => String(u)).filter((u) => u.includes('/api/v1/deployments'));
+
+  it('탭: 기록된 배포 목록, commit 없음은 "정보 없음", 전후 보기는 배포 앞뒤 범위의 개요', async () => {
+    withDeployments(200, { data: [dep(1), dep(2, { commit: null, service_namespace: '' })], next_cursor: null, meta: controlMeta() });
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`);
+    const region = await screen.findByRole('region', { name: '기록된 배포' });
+    const rows = await within(region).findAllByRole('row');
+    expect(rows[1]?.textContent).toContain('1.4.1');
+    expect(rows[1]?.textContent).toContain('3f9c2ab1d4e5');
+    expect(rows[2]?.textContent).toContain('정보 없음');
+    const q = new URL(depCalls()[0] ?? '', 'http://x').searchParams;
+    expect(q.get('service_name')).toBe('checkout');
+    expect(q.get('service_namespace')).toBe('shop');
+    expect(q.get('environment')).toBe('prod');
+    const link = within(region).getByRole('link', { name: '1.4.1 배포 전후 RED 보기' });
+    const href = new URL(link.getAttribute('href') ?? '', 'http://x').searchParams;
+    expect(href.get('from')).toBe(new Date(NOW - 70 * 60_000).toISOString());
+    // 끝은 지금 + 4분을 넘지 않는다
+    expect(href.get('to')).toBe(new Date(NOW + 4 * 60_000).toISOString());
+    expect(href.has('tab')).toBe(false);
+    expect(href.has('range')).toBe(false);
+  });
+
+  it('탭: 빈 결과는 "기록된 배포 없음"이지 배포가 없었다는 뜻이 아니다. 404는 꺼짐, 403은 권한', async () => {
+    withDeployments(200, { data: [], next_cursor: null, meta: controlMeta() });
+    const first = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`] })} />);
+    expect(await screen.findByText('이 범위에 기록된 배포가 없습니다')).toBeTruthy();
+    expect(screen.getByText(/배포가 없었다는 뜻이 아닙니다/)).toBeTruthy();
+    first.unmount();
+    withDeployments(404, { error: { code: 'NOT_FOUND', message: 'x', request_id: 'r', retryable: false } });
+    const second = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`] })} />);
+    expect(await screen.findByText('이 배포에서는 배포 이벤트를 쓸 수 없습니다')).toBeTruthy();
+    expect(screen.queryByText('이 범위에 기록된 배포가 없습니다')).toBeNull();
+    second.unmount();
+    withDeployments(403, { error: { code: 'FORBIDDEN', message: 'x', request_id: 'r', retryable: false } });
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`);
+    expect(await screen.findByText('배포 기록을 볼 권한이 없습니다')).toBeTruthy();
+  });
+
+  it('탭: 다음 page는 cursor로 이어 붙인다', async () => {
+    const base = handler;
+    handler = (url, init) => {
+      if (!url.includes('/api/v1/deployments')) return base(url, init);
+      return url.includes('cursor=') ? json(200, { data: [dep(2)], next_cursor: null, meta: controlMeta() }) : json(200, { data: [dep(1)], next_cursor: 'c1', meta: controlMeta() });
     };
-    const depCalls = () => vi.mocked(fetch).mock.calls.map(([u]) => String(u)).filter((u) => u.includes('/api/v1/deployments'));
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`);
+    await userEvent.click(await screen.findByRole('button', { name: '다음 100개' }));
+    const region = screen.getByRole('region', { name: '기록된 배포' });
+    await vi.waitFor(() => expect(within(region).getAllByRole('row')).toHaveLength(3));
+    expect(depCalls().at(-1)).toContain('cursor=c1');
+  });
 
-    it('탭: 기록된 배포 목록, commit 없음은 "정보 없음", 전후 보기는 배포 앞뒤 범위의 개요', async () => {
-      withDeployments(200, { data: [dep(1), dep(2, { commit: null, service_namespace: '' })], next_cursor: null, meta: controlMeta() });
-      renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`);
-      const region = await screen.findByRole('region', { name: '기록된 배포' });
-      const rows = await within(region).findAllByRole('row');
-      expect(rows[1]?.textContent).toContain('1.4.1');
-      expect(rows[1]?.textContent).toContain('3f9c2ab1d4e5');
-      expect(rows[2]?.textContent).toContain('정보 없음');
-      const q = new URL(depCalls()[0] ?? '', 'http://x').searchParams;
-      expect(q.get('service_name')).toBe('checkout');
-      expect(q.get('service_namespace')).toBe('shop');
-      expect(q.get('environment')).toBe('prod');
-      const link = within(region).getByRole('link', { name: '1.4.1 배포 전후 RED 보기' });
-      const href = new URL(link.getAttribute('href') ?? '', 'http://x').searchParams;
-      expect(href.get('from')).toBe(new Date(NOW - 70 * 60_000).toISOString());
-      // 끝은 지금 + 4분을 넘지 않는다
-      expect(href.get('to')).toBe(new Date(NOW + 4 * 60_000).toISOString());
-      expect(href.has('tab')).toBe(false);
-      expect(href.has('range')).toBe(false);
-    });
+  it('개요: 범위 안 배포는 차트 표시선과 키보드로 갈 수 있는 목록이다', async () => {
+    withDeployments(200, { data: [dep(1)], next_cursor: null, meta: controlMeta() });
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h`);
+    const strip = await screen.findByRole('region', { name: '이 범위의 배포' });
+    expect(await within(strip).findByRole('link', { name: /1\.4\.1 전후 보기/ })).toBeTruthy();
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-marker="배포 1.4.1"]').length).toBeGreaterThan(0));
+    expect(screen.getAllByRole('img').some((i) => i.getAttribute('aria-label')?.includes('배포 표시 1개'))).toBe(true);
+  });
 
-    it('탭: 빈 결과는 "기록된 배포 없음"이지 배포가 없었다는 뜻이 아니다. 404는 꺼짐, 403은 권한', async () => {
-      withDeployments(200, { data: [], next_cursor: null, meta: controlMeta() });
-      const first = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`] })} />);
-      expect(await screen.findByText('이 범위에 기록된 배포가 없습니다')).toBeTruthy();
-      expect(screen.getByText(/배포가 없었다는 뜻이 아닙니다/)).toBeTruthy();
-      first.unmount();
-      withDeployments(404, { error: { code: 'NOT_FOUND', message: 'x', request_id: 'r', retryable: false } });
-      const second = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`] })} />);
-      expect(await screen.findByText('이 배포에서는 배포 이벤트를 쓸 수 없습니다')).toBeTruthy();
-      expect(screen.queryByText('이 범위에 기록된 배포가 없습니다')).toBeNull();
-      second.unmount();
-      withDeployments(403, { error: { code: 'FORBIDDEN', message: 'x', request_id: 'r', retryable: false } });
-      renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`);
-      expect(await screen.findByText('배포 기록을 볼 권한이 없습니다')).toBeTruthy();
-    });
+  it('개요: 기록 없음·실패·꺼짐을 구별한다(실패를 "기록 없음"으로 보이지 않는다)', async () => {
+    withDeployments(200, { data: [], next_cursor: null, meta: controlMeta() });
+    const first = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h`] })} />);
+    expect(await screen.findByText('기록된 배포 없음')).toBeTruthy();
+    first.unmount();
+    withDeployments(503, { error: { code: 'UNAVAILABLE', message: 'x', request_id: 'r', retryable: true } });
+    const second = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h`] })} />);
+    expect(await screen.findByText(/배포 표시를 불러오지 못했습니다/)).toBeTruthy();
+    expect(screen.queryByText('기록된 배포 없음')).toBeNull();
+    second.unmount();
+    withDeployments(404, { error: { code: 'NOT_FOUND', message: 'x', request_id: 'r', retryable: false } });
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h`);
+    await screen.findByRole('region', { name: '요청량' });
+    // 로딩 표시가 사라져야(404를 받아) 판정한다 — 불러오는 중에도 줄이 없어 거짓 통과하지 않게
+    await vi.waitFor(() => expect(screen.queryByText('배포 표시 확인 중')).toBeNull());
+    expect(screen.queryByRole('region', { name: '이 범위의 배포' })).toBeNull();
+    expect(screen.queryByText('기록된 배포 없음')).toBeNull();
+    expect(screen.queryByText(/불러오지 못했습니다/)).toBeNull();
+  });
 
-    it('탭: 다음 page는 cursor로 이어 붙인다', async () => {
-      const base = handler;
-      handler = (url, init) => {
-        if (!url.includes('/api/v1/deployments')) return base(url, init);
-        return url.includes('cursor=') ? json(200, { data: [dep(2)], next_cursor: null, meta: controlMeta() }) : json(200, { data: [dep(1)], next_cursor: 'c1', meta: controlMeta() });
-      };
-      renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`);
-      await userEvent.click(await screen.findByRole('button', { name: '다음 100개' }));
-      const region = screen.getByRole('region', { name: '기록된 배포' });
-      await vi.waitFor(() => expect(within(region).getAllByRole('row')).toHaveLength(3));
-      expect(depCalls().at(-1)).toContain('cursor=c1');
-    });
+  it('개요: 실패하면 표시선을 그리지 않는다(새로고침 실패 포함), 403은 권한', async () => {
+    withDeployments(200, { data: [dep(1)], next_cursor: null, meta: controlMeta() });
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h`);
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-marker]').length).toBeGreaterThan(0));
+    withDeployments(503, { error: { code: 'UNAVAILABLE', message: 'x', request_id: 'r', retryable: true } });
+    await userEvent.click(screen.getByRole('button', { name: /새로고침/ }));
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-marker]').length).toBe(0));
+    expect(await screen.findByText(/배포 표시를 불러오지 못했습니다/)).toBeTruthy();
+  });
 
-    it('개요: 범위 안 배포는 차트 표시선과 키보드로 갈 수 있는 목록이다', async () => {
-      withDeployments(200, { data: [dep(1)], next_cursor: null, meta: controlMeta() });
-      renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h`);
-      const strip = await screen.findByRole('region', { name: '이 범위의 배포' });
-      expect(await within(strip).findByRole('link', { name: /1\.4\.1 전후 보기/ })).toBeTruthy();
-      await vi.waitFor(() => expect(document.querySelectorAll('[data-marker="배포 1.4.1"]').length).toBeGreaterThan(0));
-      expect(screen.getAllByRole('img').some((i) => i.getAttribute('aria-label')?.includes('배포 표시 1개'))).toBe(true);
-    });
+  it('개요: 표시선을 누르면 전후 범위로 간다. 범위 밖 배포는 선이 없다. 잘리면 알린다', async () => {
+    withDeployments(200, { data: [dep(1), dep(90)], next_cursor: 'more', meta: controlMeta() });
+    const router = renderAt(`/o/acme/services/${ID}?tz=UTC&env=prod&range=1h`);
+    await vi.waitFor(() => expect(document.querySelectorAll('[data-marker="배포 1.4.1"]').length).toBeGreaterThan(0));
+    expect(document.querySelectorAll('[data-marker="배포 1.4.90"]').length).toBe(0); // 15시간 전(범위 밖)
+    expect(screen.getByText(/표시선은 최근 100개까지/)).toBeTruthy();
+    expect(screen.getAllByRole('img').some((i) => i.getAttribute('aria-label')?.includes('배포 표시 1개 이상'))).toBe(true);
+    fireEvent.click(document.querySelector('[data-marker-hit="배포 1.4.1"]') as Element);
+    await vi.waitFor(() => expect(new URLSearchParams(router.state.location.search).get('from')).toBe(new Date(NOW - 70 * 60_000).toISOString()));
+    const q = new URLSearchParams(router.state.location.search);
+    expect(q.get('tz')).toBe('UTC');
+    expect(q.get('env')).toBe('prod');
+    expect(q.has('range')).toBe(false);
+  });
 
-    it('개요: 기록 없음·실패·꺼짐을 구별한다(실패를 "기록 없음"으로 보이지 않는다)', async () => {
-      withDeployments(200, { data: [], next_cursor: null, meta: controlMeta() });
-      const first = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h`] })} />);
-      expect(await screen.findByText('기록된 배포 없음')).toBeTruthy();
-      first.unmount();
-      withDeployments(503, { error: { code: 'UNAVAILABLE', message: 'x', request_id: 'r', retryable: true } });
-      const second = render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/o/acme/services/${ID}?tz=UTC&range=1h`] })} />);
-      expect(await screen.findByText(/배포 표시를 불러오지 못했습니다/)).toBeTruthy();
-      expect(screen.queryByText('기록된 배포 없음')).toBeNull();
-      second.unmount();
-      withDeployments(404, { error: { code: 'NOT_FOUND', message: 'x', request_id: 'r', retryable: false } });
-      renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h`);
-      await screen.findByRole('region', { name: '요청량' });
-      await vi.waitFor(() => expect(depCalls().length).toBeGreaterThan(2));
-      expect(screen.queryByRole('region', { name: '이 범위의 배포' })).toBeNull();
-      expect(screen.queryByText('기록된 배포 없음')).toBeNull();
-    });
+  it('탭: 503은 "0개"로 보이지 않고, 다시 시도는 첫 page를 다시 부른다', async () => {
+    withDeployments(503, { error: { code: 'UNAVAILABLE', message: 'x', request_id: 'r', retryable: true } });
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h&tab=deployments`);
+    const retry = await screen.findByRole('button', { name: /다시 시도/ });
+    const region = screen.getByRole('region', { name: '기록된 배포' });
+    expect(region.textContent).not.toContain('0개');
+    const calls = depCalls().length;
+    withDeployments(200, { data: [dep(1)], next_cursor: null, meta: controlMeta() });
+    await userEvent.click(retry);
+    await vi.waitFor(() => expect(depCalls().length).toBeGreaterThan(calls));
+    await vi.waitFor(() => expect(within(region).getAllByRole('row')).toHaveLength(2));
+  });
+
+  it('탭: 90일 넘은 배포는 전후 보기 대신 이유, 범위가 보존 밖이면 경계를 알린다', async () => {
+    const days = (n: number) => new Date(NOW - n * 24 * 3600_000).toISOString();
+    withDeployments(200, { data: [dep(1, { occurred_at: days(91) })], next_cursor: null, meta: controlMeta() });
+    renderAt(`/o/acme/services/${ID}?tz=UTC&from=${days(500)}&to=${days(300)}&tab=deployments`);
+    const region = await screen.findByRole('region', { name: '기록된 배포' });
+    expect(await within(region).findByText('1분 해상도 보존(90일) 밖이라 전후 비교 불가')).toBeTruthy();
+    expect(within(region).queryByRole('link', { name: /전후 RED/ })).toBeNull();
+    expect(within(region).getByText(/이전은 배포 기록 보존\(395일\) 밖입니다/)).toBeTruthy();
+  });
+
+  it('환경·namespace 없는 서비스: service_namespace는 빈 값으로 보내고 environment는 생략, 표시에 환경을 적는다', async () => {
+    const base = handler;
+    handler = (url, init) => {
+      if (url.endsWith(`/api/v1/services/${ID}`)) return json(200, { data: { ...svc, namespace: '', environment: '' }, meta });
+      if (url.includes('/api/v1/deployments')) return json(200, { data: [dep(1)], next_cursor: null, meta: controlMeta() });
+      return base(url, init);
+    };
+    renderAt(`/o/acme/services/${ID}?tz=UTC&range=1h`);
+    const strip = await screen.findByRole('region', { name: '이 범위의 배포' });
+    expect(await within(strip).findByText('1.4.1 (prod)')).toBeTruthy();
+    const q = new URL(depCalls()[0] ?? '', 'http://x').searchParams;
+    expect(q.has('service_namespace')).toBe(true);
+    expect(q.get('service_namespace')).toBe('');
+    expect(q.has('environment')).toBe(false);
   });
 });
