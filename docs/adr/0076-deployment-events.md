@@ -49,7 +49,7 @@ S02 시안은 RED 차트 위의 배포 표시선, 상단 "최근 배포" 배너,
   - 그래서 `telemetry.read`로 배포를 보는 사람이 감사 권한 없이 사람 식별자를 보지 않는다(ADR 0015 §4). 사람 식별자의 보존은 감사 보존을 따른다(D04 §04).
 - **서비스는 자연 키(namespace·이름·환경)로 저장한다.** catalog의 service_id로 바꾸지 않는다.
   - 배포가 첫 telemetry보다 먼저 올 수 있고, 서비스 이름이 바뀌어도 기록이 남아야 한다(D02 §08).
-  - 화면은 서비스 상태(ADR 0073)와 같은 규칙으로 서비스 행에 맞춘다.
+  - 화면은 서비스의 이름(대소문자 무시)·namespace·환경으로 맞춘다. namespace는 정확히 일치한다 — 서비스 상태(ADR 0073)의 "조건 없음은 넓게 적용"과 다르다. 그래서 CI는 telemetry의 `service.namespace`와 같은 값을 보내야 한다(control-api README). 환경 속성이 없는 서비스는 환경을 거르지 않고 표시에 환경을 적는다.
 - **ClickHouse가 아니다.** 양이 작은 제어 데이터이고 unique·RLS·감사·outbox와 같은 트랜잭션이 필요하다(D02 §03 — 제어 데이터는 control-api가 소유한다).
 - **저장하지 않는 것:** 변경 설명·메시지·임의 속성. 자유 텍스트는 PII·secret이 섞일 수 있다(D04 §03). New Relic·Grafana는 이것들을 받지만, 이 명세는 범위를 좁게 정했다.
 - **보존 395일:** metric 1시간 rollup 보존(ADR 0028)과 같다. 차트에 표시선을 그릴 수 있는 가장 긴 범위다.
@@ -155,7 +155,7 @@ D03 §01은 두 번째 원천으로 "resource version 변경"을 든다. 이번�
 - 표본 span에서 감지하면 시각이 실제 배포보다 늦거나 빗나간다(계약 5와 같은 이유).
 - 자동 감지는 재검토 조건이다. `source` 열은 그때 `detected`를 더하려고 둔다.
 
-### 5. 화면 (다음 PR)
+### 5. 화면
 
 - **S02 deployments 탭:** 기록된 배포 목록(시각·version·commit·환경·namespace). commit은 글자 그대로 보이고 링크를 만들지 않는다(저장소 URL을 모른다).
 - **S02 RED 차트:** 범위 안의 배포 시각에 표시선을 긋는다. 선만 있고 값은 없다.
@@ -165,7 +165,7 @@ D03 §01은 두 번째 원천으로 "resource version 변경"을 든다. 이번�
   - 이번 해석은 표시선을 고르면 배포 전후 범위로 같은 서비스 RED를 여는 것이다. RED는 비샘플링 metric이다(계약 5).
   - span·log의 version 열(ADR 0075)로 오류율·지연을 비교하지 않는다.
   - metric의 version별 나눔은 metric resource에 `service.version` label이 있고 metric 조회 group 범위(ADR 0047) 안일 때만 한다(화면 PR에서 확인). 아니면 전후 시간 비교만 한다.
-- **flag:** `MONTRACER_DEPLOYMENTS_API_ENABLED`(기본 true). 끄면 두 경로가 404이고, 화면은 탭·표시선을 그리지 않는다(빈 결과와 다르다).
+- **flag:** `MONTRACER_DEPLOYMENTS_API_ENABLED`(기본 true). 끄면 두 경로가 404다. 화면은 개요 줄·표시선을 그리지 않고, 배포 탭은 "쓸 수 없습니다"라고 말한다(빈 결과와 다르다).
 
 ### 6. 운영 장치 (DoD, D06 §02)
 
@@ -248,7 +248,7 @@ D02·D03 원본(docx) 개정 후보다. 원본 개정은 문서 책임자의 일
 
 ## Rollback
 
-- `MONTRACER_DEPLOYMENTS_API_ENABLED=false`면 두 경로가 404이고, 화면은 탭·표시선을 그리지 않는다.
+- `MONTRACER_DEPLOYMENTS_API_ENABLED=false`면 두 경로가 404다. 화면은 표시선을 그리지 않고 배포 탭은 꺼짐을 알린다.
 - 표는 남겨도 해가 없다(expand-only). 되돌릴 때는 control-api를 revert한다.
 - CI 쪽 호출은 404를 받는다. 선택 단계로 호출하도록 안내했으므로 배포를 막지 않는다.
 
@@ -259,6 +259,8 @@ D02·D03 원본(docx) 개정 후보다. 원본 개정은 문서 책임자의 일
 - outbox 소비자가 생기면: `actor_id`를 어디까지 전달할지 정한다(사람 식별자)
 - 변경 설명·링크 요구가 생기면: D03 §12 저장 범위 개정 + PII 정책(D04 §03)
 - 분당 60건 한도에 닿는 조직이 생기면: 한도 조정(실측)
+- "최근 배포" 배너, version별 RED 나눔을 넣을 때: metric의 `service.version` label이 group 범위(ADR 0047)와 cardinality 상한 안에 있는지 실데이터로 확인한다. S02 filter는 `service.name`·환경을 metric label로 쓰고 있어 경로는 있지만 실데이터 확인은 하지 않았다
+- 90일이 지난 배포의 전후 비교 요구가 생기면: 1시간 rollup 범위로 여는 전후 보기
 
 ## 증거
 
@@ -266,6 +268,8 @@ D02·D03 원본(docx) 개정 후보다. 원본 개정은 문서 책임자의 일
   - handler(`internal/controlapi`): 새 행·재생·다른 본문 409·다른 key 같은 값 200·timestamp 생략 재시도 한 행(OpenAPI 계약), 검증 16종(자유 텍스트·본문 tenant 거절 포함), 권한(Developer·Viewer·scope 없는 key·제한 key의 다른 환경 403), 429·Retry-After, 조회 기본 범위·namespace 구별·cursor·다른 query cursor 400·제한 key 밖 환경 403, flag off 404, 결과 지표
   - PostgreSQL 통합(`internal/controldb`): 대소문자만 다른 이름 한 행, 다른 시각 새 행, 감사·outbox는 새 행만, UPDATE 권한 없음, 한도(새 행만·같은 값은 막히지 않음·key를 남기지 않아 나중에 재시도), 정렬·keyset·namespace·환경 제한·첫 page snapshot·`expires_at`, 만료 지우기는 그 tenant 행만
   - 격리(`tests/isolation`): 위조 tenant header 무시, 본문 tenant 400, 같은 key도 B의 새 행, ingest key 거절
+- 화면 시험(`ServiceDetail.test.tsx`): 탭 목록·commit 없음·전후 링크 범위, 빈 결과·404·403·503(0개 아님)·다시 시도, 다음 page, 90일 넘은 배포·보존 경계, 개요 줄·표시선·설명, 기록 없음·실패·꺼짐 구별, 새로고침 실패 시 표시선 제거, 표시선 누르기·범위 밖 제외·잘림 알림, 환경·namespace 없는 서비스의 요청과 표시.
+- 화면 리뷰: P0 없음, P1 5건은 [PS-0019](../troubleshooting/PS-0019-deployment-screen-state-gaps.md), P2 반영.
 - 설계 검토(spec-reviewer, 2026-11-02): P0 없음.
   - P1 3건 반영:
     - Idempotency-Key 필수(D02 §12·§20)
@@ -285,9 +289,10 @@ D02·D03 원본(docx) 개정 후보다. 원본 개정은 문서 책임자의 일
   - 백엔드 리뷰(spec-reviewer: P0·P1 없음) 반영: 위 입력 검증, `to`만 준 조회, 지표 series 미리 만들기, RLS 자체 시험(다른 tenant·WITH CHECK·context 없음·FORCE), 동시 같은 값 시험, 만료 상한 시험, cursor 범위 재생성 시험, 아키텍처 그림, dev proxy 경로. 사용자 rate 문구 정정(미구현).
   - §2 분당 한도 셈은 트랜잭션 안의 count라 동시 요청에서 조금 넘을 수 있다(엄격한 상한이 아니라 실수 방지 목적).
 - 2026-11-05 (구현, 화면 PR)
-  - S02 배포 탭: 기록된 배포 목록(시각·버전·commit·환경·namespace, 다음 100개), 전후 보기. 빈 결과는 "이 범위에 기록된 배포가 없습니다"와 "배포가 없었다는 뜻이 아닙니다", 404는 꺼짐, 403은 권한으로 가른다. 범위가 395일을 넘으면 줄이라고 안내한다.
+  - S02 배포 탭: 기록된 배포 목록(시각·버전·commit·환경·namespace, 다음 100개), 전후 보기. 빈 결과는 "이 범위에 기록된 배포가 없습니다"와 "배포가 없었다는 뜻이 아닙니다", 404는 꺼짐, 403은 권한으로 가른다. 범위 앞쪽이 보존(395일) 밖이면 그 경계를 알린다(범위 길이는 조사 context가 막는다).
   - S02 개요: RED 차트 3개에 점선 표시선(값 없음, 시각만), 차트 설명에 배포 수, 그 위 "이 범위의 배포" 줄(최근 5개, 전후 보기 링크, 모두 보기 — 표시선의 키보드·낭독기 대안). 조회 실패면 표시선을 그리지 않고 "표시선이 없어도 배포가 없었다는 뜻이 아닙니다"라고 말한다. 404면 줄을 그리지 않는다.
-  - 전후 보기: 같은 서비스 개요를 배포 앞뒤 1시간으로 연다(RED는 비샘플링 metric, 계약 5). 끝은 지금 + 4분을 넘지 않는다.
+  - 전후 보기: 같은 서비스 개요를 배포 앞뒤 1시간으로 연다(RED는 비샘플링 metric, 계약 5). 끝은 지금 + 4분을 넘지 않는다. 표시선을 눌러도 같다(D05 §05). 그 범위가 1분 rollup 보존(90일) 밖이면 링크 대신 이유를 보인다.
+  - 기능 상태 등록부(F03)는 `planned` 그대로다(release 성숙도, S02 나머지 탭·SLO가 남음).
   - §5의 metric version별 나눔과 "최근 배포" 배너는 이번에 넣지 않았다(version별 RED는 metric resource label 확인이 먼저다). 재검토 조건에 더한다.
   - 표시선은 첫 page(최대 100개)만이다. 더 있으면 "최근 100개 이상 — 모두 보기"로 알린다.
 
