@@ -33,6 +33,7 @@ import { REASON_LABEL, formatDateTime, formatMilliseconds, formatPercent, format
 import { ServiceStatus } from './ServiceList.tsx';
 import { EmptyState, ErrorNotice, Skeleton, SourceBadge, StatusBadge } from './states.tsx';
 import { DependencyPanelRoute, DependencyTab, useDependencies } from './Dependencies.tsx';
+import { DeploymentStrip, DeploymentTab, deploymentMarkers, useDeploymentMarkers } from './Deployments.tsx';
 import { getServiceHealth } from '../../api/serviceHealth.ts';
 import { VerdictBadge, healthVerdicts, type Verdict } from './serviceHealth.tsx';
 import './services.css';
@@ -50,11 +51,10 @@ const TABS = [
 type TabId = (typeof TABS)[number]['id'];
 
 // 아직 API가 없는 탭과 그 이유 (ADR 0042, 작업계획서 E03·E04).
-const UNAVAILABLE: Record<Exclude<TabId, 'overview' | 'resources' | 'dependencies'>, string> = {
-  instances: '인스턴스는 수집 경로가 instance·version을 저장하기 시작하면 보입니다.',
+const UNAVAILABLE: Record<Exclude<TabId, 'overview' | 'resources' | 'dependencies' | 'deployments'>, string> = {
+  instances: '인스턴스는 조회 API가 생기면 보입니다. instance·version 저장은 시작했습니다(ADR 0075).',
   errors: '오류 그룹은 errors 검색 API가 생기면 보입니다.',
   profiles: '프로파일은 profile 수집(Phase G1)과 함께 제공됩니다.',
-  deployments: '배포 marker와 버전 비교는 배포 이벤트 API(POST /deployments)가 생기면 보입니다.',
 };
 
 function isTab(v: string | null): v is TabId {
@@ -148,7 +148,10 @@ export function ServiceDetail() {
           )}
         </>
       )}
-      {tab !== 'overview' && tab !== 'resources' && tab !== 'dependencies' && (
+      {svc !== null && tab === 'deployments' && (
+        <DeploymentTab org={org} svc={svc} fromMs={fromMs} toMs={toMs} nowMs={nowMs} timeZone={ctx.timeZone} refreshTick={refreshTick} />
+      )}
+      {tab !== 'overview' && tab !== 'resources' && tab !== 'dependencies' && tab !== 'deployments' && (
         <EmptyState reason="planned" title="아직 제공되지 않습니다">
           {UNAVAILABLE[tab]}
         </EmptyState>
@@ -319,6 +322,9 @@ function Red({
   const loading = all.some((s) => s.status === 'loading');
   const fromMs = Date.parse(win.fromIso);
   const toMs = Date.parse(win.toIso);
+  // 개요 차트의 배포 표시선(ADR 0076). 조회가 실패하면 지난 표시선을 지금 것처럼 그리지 않는다
+  const deployments = useDeploymentMarkers(org, svc, fromMs, toMs, refreshTick, tab === 'overview');
+  const markers = deployments.error === null ? deploymentMarkers(deployments.data ?? []) : [];
 
   const chart = combineStatus(seriesOf(q.chartCounts), win.chartStepSeconds);
   const total = combineStatus(seriesOf(q.totalCounts), win.rangeSeconds);
@@ -366,6 +372,7 @@ function Red({
           {DURATION_METRIC} histogram이 이 범위에 없습니다. OpenTelemetry HTTP 서버 계측이 켜져 있는지 확인하거나 시간 범위를 넓혀 보세요.
         </EmptyState>
       )}
+      {tab === 'overview' && <DeploymentStrip remote={deployments} timeZone={ctx.timeZone} nowMs={Date.now()} />}
       {tab === 'overview' && !noSeries && (
         <div className="mt-red__cards">
           <RedCard
@@ -377,7 +384,7 @@ function Red({
             loading={q.totalCounts.status === 'loading'}
             chart={chartOr(
               q.chartCounts,
-              <MetricChart title="요청량" points={chart.requestsPerSecond} format={formatRate} unit=" req/s" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
+              <MetricChart markers={markers} title="요청량" points={chart.requestsPerSecond} format={formatRate} unit=" req/s" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
             )}
             chartLoading={q.chartCounts.status === 'loading'}
           />
@@ -390,7 +397,7 @@ function Red({
             loading={q.totalCounts.status === 'loading'}
             chart={chartOr(
               q.chartCounts,
-              <MetricChart title="오류율" points={chart.errorRate} format={formatPercent} unit="%" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
+              <MetricChart markers={markers} title="오류율" points={chart.errorRate} format={formatPercent} unit="%" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
             )}
             chartLoading={q.chartCounts.status === 'loading'}
           />
@@ -405,7 +412,7 @@ function Red({
             action={slowTraceAction(org, params, svc.service_id, q.totalP95.error === null ? p95Total : failedPoint, win)}
             chart={chartOr(
               q.chartP95,
-              <MetricChart title="p95 지연" points={p95Chart} format={formatMilliseconds} unit="" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
+              <MetricChart markers={markers} title="p95 지연" points={p95Chart} format={formatMilliseconds} unit="" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
             )}
             chartLoading={q.chartP95.status === 'loading'}
           />
