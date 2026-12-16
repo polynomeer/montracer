@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/polynomeer/montracer/internal/alerting"
 	"github.com/polynomeer/montracer/internal/authz"
 	"github.com/polynomeer/montracer/internal/controldb"
 )
@@ -137,7 +138,7 @@ func TestMonitorStatusForbiddenForRestrictedKeys(t *testing.T) {
 }
 
 // 값 시계열(ADR 0077): 지난 revision도 값의 정의가 같으면 comparable이고 그때의 임계값을 준다. 읽지 못하는 정의는 operator가 null이고
-// comparable이 아니다. 값을 기록하지 않은 행은 unrecorded, 지금 상태가 없는 group의 labels는 null이다.
+// comparable이 아니다. 값을 기록하지 않은 행은 not_recorded, 지금 상태가 없는 group의 labels는 null이다.
 func TestMonitorTimelineValues(t *testing.T) {
 	store := newFakeMonitors()
 	h := monitorHandler(t, store, principals{"dev": user(t, authz.RoleDeveloper)})
@@ -150,7 +151,7 @@ func TestMonitorTimelineValues(t *testing.T) {
 	live, gone, reason := strings.Repeat("a", 64), strings.Repeat("b", 64), "below_minimum_requests"
 	row := func(minutes int, rev int64) controldb.EvaluationValueRow {
 		end := now.Add(-time.Duration(minutes) * time.Minute)
-		return controldb.EvaluationValueRow{Slot: end, Revision: rev, Status: "evaluated", WindowEnd: &end}
+		return controldb.EvaluationValueRow{Slot: end, Revision: rev, Status: "evaluated"}
 	}
 	unrecorded, broken, below, good := row(50, 1), row(40, 2), row(30, 3), row(10, 4)
 	broken.Status, broken.ValueGroups, broken.Reason = "error", &zero, &reason
@@ -168,19 +169,22 @@ func TestMonitorTimelineValues(t *testing.T) {
 		t.Fatalf("timeline: %d %s", rec.Code, rec.Body)
 	}
 	v := tl.Data.Values
-	if len(v.Points) != 3 || len(v.Unrecorded) != 1 || len(v.Revisions) != 4 || v.Truncated || v.BucketSeconds != 300 {
+	if len(v.Points) != 4 || len(v.Revisions) != 4 || v.Truncated || v.BucketSeconds != 300 {
 		t.Fatalf("values = %+v", v)
 	}
 	if r := v.Revisions; !r[0].Comparable || *r[0].Threshold != 0.5 || r[1].Comparable || r[1].Operator != nil || !r[2].Comparable || *r[3].Threshold != 0.02 {
 		t.Errorf("revisions = %+v", r)
 	}
-	if p := v.Points[0]; p.Errors != 1 || p.Value != nil || p.GroupHash != nil {
+	if p := v.Points[0]; *p.Reason != alerting.ReasonNotRecorded || p.Unrecorded != 1 || p.Evaluations != 0 || p.Value != nil {
+		t.Errorf("unrecorded point = %+v", p)
+	}
+	if p := v.Points[1]; p.Errors != 1 || p.Value != nil || p.GroupHash != nil {
 		t.Errorf("error point = %+v", p)
 	}
-	if p := v.Points[1]; p.Value != nil || *p.Reason != reason || *p.Requests != 1200 || p.Labels != nil || *p.GroupHash != gone {
+	if p := v.Points[2]; p.Value != nil || *p.Reason != reason || *p.Requests != 1200 || p.Labels != nil || *p.GroupHash != gone {
 		t.Errorf("below minimum point = %+v", p)
 	}
-	if p := v.Points[2]; *p.Value != 0.05 || !p.Partial || p.Labels["service.name"] != "checkout" || p.Reason != nil || p.Revision != 4 {
+	if p := v.Points[3]; *p.Value != 0.05 || !p.Partial || p.Labels["service.name"] != "checkout" || p.Reason != nil || p.Revision != 4 {
 		t.Errorf("value point = %+v", p)
 	}
 	if !strings.Contains(rec.Body.String(), `"labels":null`) {

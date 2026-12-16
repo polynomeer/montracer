@@ -256,7 +256,7 @@ func (w *Worker) compute(ctx context.Context, claim controldb.Claim, now time.Ti
 	c := completionFor(ev, episodes, in.Window)
 	rep := alerting.Represent(spec.Condition, ev)
 	c.Values = controldb.EvaluationValues{ValueGroups: rep.ValueGroups, Worst: rep.Worst, GroupKey: rep.GroupKey, Requests: rep.Requests,
-		Partial: rep.Partial, NoValueReason: rep.Reason}
+		Partial: rep.Partial, NoValueReason: rep.Reason, Repeated: rep.Repeated}
 	// 사건이 열리면 이 revision 정의의 policy로 알림을 쌓는다(같은 트랜잭션, ADR 0053)
 	c.PolicyID, c.MonitorName = spec.NotificationPolicyID, spec.Name
 	return c, countChanged(c), nil

@@ -116,7 +116,6 @@ type MonitorTimeline struct {
 // TimelineValues는 값 시계열의 재료다(ADR 0077 §3). 줄이는 일은 alerting.ReduceTimeline이 한다.
 type TimelineValues struct {
 	// Rows는 기간 전체의 평가 기록이다(시간순, 상한 없이 — 최대 7일 × 30초 = 20,160행이고 가벼운 열만 읽는다).
-	// 앞에 timelineLookback만큼 더 있다: 범위 첫 평가가 이미 판정한 window의 반복인지 알기 위해서다.
 	Rows []EvaluationValueRow
 	// Specs는 Rows에 나온 revision과 지금 revision의 저장된 정의다.
 	Specs   map[int64][]byte
@@ -130,7 +129,7 @@ type EvaluationValueRow struct {
 	Slot        time.Time
 	Revision    int64
 	Status      string
-	WindowEnd   *time.Time
+	Repeated    *bool
 	ValueGroups *int
 	Worst       *float64
 	GroupHash   *string
@@ -138,10 +137,6 @@ type EvaluationValueRow struct {
 	Partial     *bool
 	Reason      *string
 }
-
-// timelineLookback은 반복 window를 알아보려고 범위 앞에서 더 읽는 기간이다. watermark가 이보다 오래 멈추면 결측이라
-// 같은 window를 다시 평가하지 않는다(alerting.StaleAfter 10분).
-const timelineLookback = 11 * time.Minute
 
 func staleAfter(evaluationSeconds int) time.Duration {
 	return max(3*time.Duration(evaluationSeconds)*time.Second, 5*time.Minute)
@@ -488,15 +483,15 @@ func (s *MonitorStore) MonitorTimelineFor(ctx context.Context, p authz.Principal
 func timelineValues(ctx context.Context, tx pgx.Tx, id string, from, to time.Time) (TimelineValues, error) {
 	out := TimelineValues{Specs: map[int64][]byte{}, Labels: map[string]map[string]string{}}
 	rows, err := tx.Query(ctx, `
-		SELECT slot_start, revision, status, window_end, value_groups, worst_value, rep_group_hash, rep_requests, worst_partial, no_value_reason
-		FROM monitor_evaluations WHERE monitor_id = $1 AND slot_start >= $2 AND slot_start < $3 ORDER BY slot_start`, id, from.Add(-timelineLookback), to)
+		SELECT slot_start, revision, status, repeated, value_groups, worst_value, rep_group_hash, rep_requests, worst_partial, no_value_reason
+		FROM monitor_evaluations WHERE monitor_id = $1 AND slot_start >= $2 AND slot_start < $3 ORDER BY slot_start`, id, from, to)
 	if err != nil {
 		return out, classify("select evaluation values", err)
 	}
 	revisions, hashes := map[int64]bool{}, map[string]bool{}
 	for rows.Next() {
 		var r EvaluationValueRow
-		if err := rows.Scan(&r.Slot, &r.Revision, &r.Status, &r.WindowEnd, &r.ValueGroups, &r.Worst, &r.GroupHash, &r.Requests, &r.Partial, &r.Reason); err != nil {
+		if err := rows.Scan(&r.Slot, &r.Revision, &r.Status, &r.Repeated, &r.ValueGroups, &r.Worst, &r.GroupHash, &r.Requests, &r.Partial, &r.Reason); err != nil {
 			rows.Close()
 			return out, classify("scan evaluation value", err)
 		}

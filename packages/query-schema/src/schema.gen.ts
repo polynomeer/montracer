@@ -1757,6 +1757,7 @@ export interface components {
             requests: number | null;
             /** @description 그 값을 일부 window만으로 계산했다 */
             partial: boolean;
+            /** @description dry-run은 늘 1 이상이다. timeline은 새로 판정한 평가만 세므로 0일 수 있다(reason이 not_recorded 또는 repeated_window) */
             evaluations: number;
             /** @description 평가했지만 값이 없던 시점 수 */
             missing: number;
@@ -1771,6 +1772,10 @@ export interface components {
             points: components["schemas"]["MonitorValuePoint"][];
         };
         MonitorTimelinePoint: components["schemas"]["MonitorValuePoint"] & {
+            /** @description 이미 판정한 window를 다시 평가한 수. 상태를 바꾸지 않았으므로 값에 넣지 않는다. 이것뿐인 칸의 reason은 repeated_window */
+            repeated: number;
+            /** @description 값을 기록하지 않는 worker(이 기능 전)가 한 평가 수. 값 없음이 아니다. 판정한 평가가 없는 칸의 reason은 not_recorded */
+            unrecorded: number;
             revision: number;
             /** @description 값이나 사유를 낸 대표 group. monitor 전체의 결측·오류면 null */
             group_hash: string | null;
@@ -1778,10 +1783,11 @@ export interface components {
             labels: components["schemas"]["LabelMap"] | null;
         };
         /**
-         * @description 평가할 때 계산한 값의 시계열(ADR 0077). `evaluations` 목록과 달리 기간 전체를 담는다. 같은 window를 다시 평가한 값은 넣지 않는다.
+         * @description 평가할 때 판정에 쓴 값의 시계열(ADR 0077). `evaluations` 목록과 달리 기간 전체를 담는다.
          *     옛 서버는 보내지 않는다.
          */
         MonitorTimelineValues: {
+            /** @description 칸 길이. 앞 점의 end와 다음 점의 start가 이보다 멀면 그 사이에 평가가 없었다 */
             bucket_seconds: number;
             points: components["schemas"]["MonitorTimelinePoint"][];
             /** @description 같은 정의로 평가한 구간(시간순) */
@@ -1796,13 +1802,6 @@ export interface components {
                 threshold: number | null;
                 /** @description 값의 정의(대상·계산·window·최소 요청·나쁜 방향)가 지금과 같다. false면 지금 값과 한 축에 그리지 않는다 */
                 comparable: boolean;
-            }[];
-            /** @description 값을 기록하지 않은 평가 구간(이 기능 전의 기록). 값 없음이 아니다 */
-            unrecorded: {
-                /** Format: date-time */
-                from: string;
-                /** Format: date-time */
-                to: string;
             }[];
             /** @description 정의가 50번 넘게 바뀌어 앞 구간을 담지 않았다 */
             truncated: boolean;

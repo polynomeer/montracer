@@ -31,7 +31,7 @@ func num(p *float64) float64 {
 // 불변식: evaluations = 값이 있던 시점 + missing + errors, 값이 없으면 사유가 있고 partial은 false다(계약 6)
 func checkPoint(t *testing.T, p ValuePoint) {
 	t.Helper()
-	if p.Evaluations < 1 || p.Missing+p.Errors > p.Evaluations || (p.Value == nil) != (p.Missing+p.Errors == p.Evaluations) ||
+	if p.Missing+p.Errors > p.Evaluations || (p.Value == nil) != (p.Missing+p.Errors == p.Evaluations) ||
 		(p.Value == nil) != (p.Reason != nil) || (p.Value == nil && p.Partial) || p.End.Before(p.Start) {
 		t.Errorf("point breaks the invariant: %+v", p)
 	}
@@ -336,8 +336,7 @@ func TestDryRunSeriesSize(t *testing.T) {
 }
 
 func evaluation(slot time.Time, v *float64) EvaluationValue {
-	end := slot.Add(-2 * time.Minute).Truncate(time.Minute)
-	e := EvaluationValue{Slot: slot, Revision: 1, Status: MonitorEvaluated, WindowEnd: &end, ValueGroups: ip(0), Worst: v, Reason: metricvalue.ReasonNoData}
+	e := EvaluationValue{Slot: slot, Revision: 1, Status: MonitorEvaluated, ValueGroups: ip(0), Worst: v, Reason: metricvalue.ReasonNoData}
 	if v != nil {
 		h := "h1"
 		e.ValueGroups, e.GroupHash, e.Reason = ip(1), &h, ""
@@ -345,42 +344,97 @@ func evaluation(slot time.Time, v *float64) EvaluationValue {
 	return e
 }
 
-// 30초 주기 24시간(2,880건)이 잘리지 않고 300칸 안에 들어온다. 같은 window의 두 번째 값은 쓰지 않는다.
+// gaps는 화면이 "평가가 없었다"고 읽을 자리 수다.
+func gaps(tl Timeline) int {
+	n := 0
+	for i := 1; i < len(tl.Points); i++ {
+		if tl.Points[i].Start.Sub(tl.Points[i-1].End) > time.Duration(tl.BucketSeconds)*time.Second {
+			n++
+		}
+	}
+	return n
+}
+
+// 30초 주기: 24시간(2,880건)이 300칸 안에 들어오고 반복 평가의 값은 쓰지 않는다. 짧은 범위에서도 거짓 공백이 없다.
 func TestReduceTimelineRepeatedWindow(t *testing.T) {
 	s := spec(t, errorRatioSpec)
 	s.EvaluationSeconds = 30
-	from := t0.Add(-24 * time.Hour)
+	for _, r := range []time.Duration{time.Hour, 24 * time.Hour} {
+		from := t0.Add(-r)
+		var rows []EvaluationValue
+		for at := from; at.Before(t0); at = at.Add(30 * time.Second) {
+			e := evaluation(at, fp(0.01))
+			if at.Second() == 30 {
+				e.Worst, e.Repeated = fp(0.9), true // 늦은 데이터로 달라진 값. 상태를 바꾸지 않았다
+			}
+			rows = append(rows, e)
+		}
+		tl := ReduceTimeline(rows, map[int64]monitor.Spec{1: s}, s, from, t0)
+		judged, repeated := 0, 0
+		for _, p := range tl.Points {
+			checkPoint(t, p.ValuePoint)
+			judged, repeated = judged+p.Evaluations, repeated+p.Repeated
+			if num(p.Value) != 0.01 || str(p.GroupHash) != "h1" {
+				t.Fatalf("point = %+v", p)
+			}
+		}
+		if judged != len(rows)/2 || repeated != len(rows)/2 || len(tl.Points) > TimelineMaxPoints || gaps(tl) != 0 || tl.Truncated {
+			t.Errorf("%v: judged %d repeated %d points %d gaps %d", r, judged, repeated, len(tl.Points), gaps(tl))
+		}
+	}
+	// watermark가 8분 멈춤: 평가는 했으므로 공백이 아니라 "다시 평가하기만 했다"이다. worker가 멈춘 것(행 없음)만 공백이다
+	s.EvaluationSeconds = 60
 	var rows []EvaluationValue
-	for i := range 2880 {
-		v := 0.01
-		if i%2 == 1 {
-			v = 0.9 // 늦은 데이터로 달라진 두 번째 값. 상태를 바꾸지 않았다
+	for i := range 30 {
+		if i >= 20 && i < 25 {
+			continue
 		}
-		rows = append(rows, evaluation(from.Add(time.Duration(i)*30*time.Second), fp(v)))
+		e := evaluation(minute(i), fp(0.01))
+		e.Repeated = i >= 5 && i < 13
+		rows = append(rows, e)
 	}
-	tl := ReduceTimeline(rows, map[int64]monitor.Spec{1: s}, s, from, t0)
-	n := 0
-	for _, p := range tl.Points {
-		checkPoint(t, p.ValuePoint)
-		n += p.Evaluations
-		if num(p.Value) != 0.01 || str(p.GroupHash) != "h1" {
-			t.Fatalf("point = %+v", p)
-		}
-	}
-	if n != 1440 || len(tl.Points) > TimelineMaxPoints || len(tl.Points) < 200 || tl.Truncated || len(tl.Unrecorded) != 0 {
-		t.Errorf("evaluations %d points %d %+v", n, len(tl.Points), tl.Unrecorded)
-	}
-	// 범위 첫 행이 범위 앞에서 이미 판정한 window의 반복이면 뺀다(앞선 행은 점이 되지 않는다)
-	tl = ReduceTimeline(rows[:2], map[int64]monitor.Spec{1: s}, s, rows[1].Slot, t0)
-	if len(tl.Points) != 0 {
-		t.Errorf("repeated window at the range start = %+v", tl.Points)
+	tl := ReduceTimeline(rows, map[int64]monitor.Spec{1: s}, s, t0, t0.Add(time.Hour))
+	if gaps(tl) != 1 || len(tl.Points) != 25 || str(tl.Points[5].Reason) != ReasonRepeatedWindow || tl.Points[5].Value != nil || tl.Points[5].Evaluations != 0 {
+		t.Errorf("stalled watermark: gaps %d points %d %+v", gaps(tl), len(tl.Points), tl.Points[5])
 	}
 }
 
-// 칸 수 상한과 주기 배수. 조회 실패 뒤 같은 window를 다시 평가한 값은 판정에 쓴 값이라 남는다.
+// 같은 window의 두 번째 평가에서 늦게 나타난 group이 경보를 내면 그 값이 기록·시계열에 남는다(반복은 group마다 다르다)
+func TestLateGroupInRepeatedWindow(t *testing.T) {
+	s := spec(t, errorRatioSpec)
+	s.ForSeconds = 0
+	w := Window{Start: minute(-5), End: minute(0)}
+	a := count("a", "200", 1000)
+	in := func(bs ...telemetrystore.MetricBucket) Input { return Input{Window: w, Result: Compute(s, bs)} }
+	first := Evaluate(s, nil, nil, in(a), minute(2))
+	prev, labels := map[string]Instance{}, map[string]map[string]string{}
+	for _, g := range first.Groups {
+		prev[g.Key], labels[g.Key] = g.Next, g.Labels
+	}
+	r := Represent(s.Condition, Evaluate(s, prev, labels, in(a), minute(3)))
+	if !r.Repeated || num(r.Worst) != 0 {
+		t.Errorf("same data = %+v", r)
+	}
+	second := Evaluate(s, prev, labels, in(a, count("b", "200", 500), count("b", "500", 500)), minute(3))
+	r = Represent(s.Condition, second)
+	opened := false
+	for _, g := range second.Groups {
+		opened = opened || g.Transition.Opened
+	}
+	if !opened || r.Repeated || num(r.Worst) != 0.5 || r.ValueGroups != 1 {
+		t.Errorf("late group = %+v opened %v", r, opened)
+	}
+	// 반복된 group의 나쁜 값은 새 판정의 대표가 되지 않는다
+	gs := []GroupEval{{Key: "a", Value: fp(0.9), Transition: Transition{Repeated: true}}, {Key: "b", Value: fp(0.1)}}
+	if r := Represent(s.Condition, MonitorEval{Status: MonitorEvaluated, Groups: gs}); num(r.Worst) != 0.1 || str(r.GroupKey) != "b" || r.Repeated {
+		t.Errorf("mixed = %+v", r)
+	}
+}
+
+// 칸 수 상한과 주기 배수. 오류와 값이 한 칸에 있으면 값과 오류 수가 함께 남는다.
 func TestReduceTimelineBucketsAndErrors(t *testing.T) {
 	for _, r := range []time.Duration{time.Minute, time.Hour, 24 * time.Hour, 7 * 24 * time.Hour, 7*24*time.Hour - time.Second} {
-		for _, iv := range []int{30, 60, 300} {
+		for _, iv := range []int{60, 300} {
 			b := bucketSeconds(r, iv)
 			if b%iv != 0 || b < iv || int(r/time.Second)/b+2 > TimelineMaxPoints+1 {
 				t.Errorf("range %v interval %d: bucket %d", r, iv, b)
@@ -391,14 +445,13 @@ func TestReduceTimelineBucketsAndErrors(t *testing.T) {
 	failed := evaluation(t0, nil)
 	failed.Status, failed.Reason = MonitorError, ErrorQueryFailed
 	ok := evaluation(t0.Add(30*time.Second), fp(0.5))
-	ok.WindowEnd = failed.WindowEnd
 	tl := ReduceTimeline([]EvaluationValue{failed, ok}, map[int64]monitor.Spec{1: s}, s, t0, t0.Add(time.Hour))
 	if len(tl.Points) != 1 || num(tl.Points[0].Value) != 0.5 || tl.Points[0].Errors != 1 || tl.Points[0].Evaluations != 2 {
 		t.Errorf("points = %+v", tl.Points)
 	}
 }
 
-// revision 경계에서 칸을 나누고, 방향은 그때의 조건이다. 값 기록 전 행은 점이 아니라 unrecorded 구간이다(값 없음과 다르다).
+// revision 경계에서 칸을 나누고, 방향은 그때의 조건이다. 값 기록 전 행은 unrecorded로 센다(값 없음과 다르다).
 func TestReduceTimelineRevisionsAndUnrecorded(t *testing.T) {
 	v1, v2, v3 := spec(t, errorRatioSpec), spec(t, errorRatioSpec), spec(t, errorRatioSpec)
 	v1.Condition = monitor.Condition{Operator: "lt", Threshold: 0.5}
@@ -416,8 +469,17 @@ func TestReduceTimelineRevisionsAndUnrecorded(t *testing.T) {
 	for _, p := range tl.Points {
 		checkPoint(t, p.ValuePoint)
 	}
-	if len(tl.Unrecorded) != 1 || !tl.Unrecorded[0].From.Equal(t0) || !tl.Unrecorded[0].To.Equal(minute(1)) {
-		t.Errorf("unrecorded = %+v", tl.Unrecorded)
+	unrecorded := 0
+	for _, p := range tl.Points {
+		unrecorded += p.Unrecorded
+	}
+	if unrecorded != 2 {
+		t.Errorf("unrecorded = %d", unrecorded)
+	}
+	// 값 기록 전 행만 있는 칸은 "값 없음"이 아니라 not_recorded다. 기록한 평가가 섞인 칸은 그 값이 보인다
+	if tl := ReduceTimeline(rows[:3], map[int64]monitor.Spec{1: v1}, v1, t0, t0.Add(time.Hour)); len(tl.Points) != 3 ||
+		str(tl.Points[0].Reason) != ReasonNotRecorded || tl.Points[0].Missing != 0 || num(tl.Points[2].Value) != 0.4 {
+		t.Errorf("unrecorded points = %+v", tl.Points)
 	}
 	if len(tl.Revisions) != 4 || tl.Revisions[0].Comparable || !tl.Revisions[1].Comparable || tl.Revisions[1].Condition.Threshold != 0.1 ||
 		!tl.Revisions[2].Comparable || tl.Revisions[3].Comparable || tl.Revisions[3].Condition != nil {
