@@ -43,5 +43,6 @@
 | [PS-0016](PS-0016-ui-return-to-and-keyboard-role-change.md) | 로그인 화면 "하던 화면으로" 링크가 `/\evil`·tab으로 다른 사이트로 갈 수 있었고, 키보드 화살표 한 번에 멤버 역할(Tenant Admin 부여 포함)이 바뀌었다 | web | 피싱·권한 오부여 (P1, 배포 전) | #70 | ADR 0068 |
 | [PS-0017](PS-0017-closed-tenant-keys-and-token-prefix.md) | 정지·폐쇄된 조직의 ingest·api key가 계속 인증됨(session만 막힘), 초대 token 접두어가 ingest key(`mti_`)와 같음 | controldb·authz·control-api | tenant 경계 (P1, 배포 전) | #71 | ADR 0069 |
 | [PS-0018](PS-0018-clickhouse-type-and-error-text-assumptions.md) | 집계 SQL이 결과 타입(`toUInt32 * 7` → UInt64)과 group 상한 오류 문구(설정 이름 없음)를 추정 — 심각도 히스토그램 scan 실패, 값 많은 facet을 예산 초과로 안내. 단위 fixture도 지어낸 문구 | telemetrystore | 표시 의미 (P1, 배포 전) | 집계 백엔드 PR | ADR 0074 |
+| [PS-0019](PS-0019-deployment-screen-state-gaps.md) | S02 배포 화면: 실패·로딩이 "0개"로 보임, 첫 page 실패의 다시 시도가 동작 안 함, 보존 밖 안내가 닿지 않는 코드, 90일 넘은 배포의 전후 보기가 계측 문제로 안내, 표시선 클릭 없음 | web | 표시 의미 (P1, 배포 전) | 배포 화면 PR | ADR 0076 |
 
 리뷰가 찾아 같은 PR에서 고친 결함(`4ceb222` metric 상충 값 계수, `91a8b69`·`cbeb2e8` 제어 DB 권한 최소화, `c18814f` CI 정규식 오탐)은 해당 ADR과 커밋 메시지에 기록되어 있다.

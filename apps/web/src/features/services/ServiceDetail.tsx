@@ -3,9 +3,10 @@
 //   nowMs는 범위가 바뀌거나 새로고침할 때만 바뀐다 — 그래야 모든 카드·차트·표가 같은 구간을 본다.
 // - RED는 비샘플링 SDK histogram이다(source badge). 값이 없으면 이유를 보이고 0으로 그리지 않는다.
 // - 의존성은 service map API(ADR 0062)를 이 서비스로 좁혀 부른다(표본 trace 기반, Dependencies.tsx).
-// - 아직 API가 없는 탭(인스턴스·오류·프로파일·배포)은 비어 있는 척하지 않고 이유를 말한다.
+// - 배포 탭·표시선은 배포 이벤트 API(ADR 0076, Deployments.tsx)다.
+// - 아직 API가 없는 탭(인스턴스·오류·프로파일)은 비어 있는 척하지 않고 이유를 말한다.
 import { useMemo, useState, type ReactNode } from 'react';
-import { Link, useOutletContext, useParams, useSearchParams } from 'react-router';
+import { Link, useNavigate, useOutletContext, useParams, useSearchParams } from 'react-router';
 import { getService } from '../../api/catalog.ts';
 import { queryMetrics } from '../../api/metrics.ts';
 import type { MetricAggregation, MetricQuery, MetricResult, MetricSeries, ServiceItem } from '../../api/types.ts';
@@ -33,6 +34,7 @@ import { REASON_LABEL, formatDateTime, formatMilliseconds, formatPercent, format
 import { ServiceStatus } from './ServiceList.tsx';
 import { EmptyState, ErrorNotice, Skeleton, SourceBadge, StatusBadge } from './states.tsx';
 import { DependencyPanelRoute, DependencyTab, useDependencies } from './Dependencies.tsx';
+import { DeploymentStrip, DeploymentTab, aroundDeploymentSearch, deploymentMarkers, useDeploymentMarkers } from './Deployments.tsx';
 import { getServiceHealth } from '../../api/serviceHealth.ts';
 import { VerdictBadge, healthVerdicts, type Verdict } from './serviceHealth.tsx';
 import './services.css';
@@ -50,11 +52,10 @@ const TABS = [
 type TabId = (typeof TABS)[number]['id'];
 
 // 아직 API가 없는 탭과 그 이유 (ADR 0042, 작업계획서 E03·E04).
-const UNAVAILABLE: Record<Exclude<TabId, 'overview' | 'resources' | 'dependencies'>, string> = {
-  instances: '인스턴스는 수집 경로가 instance·version을 저장하기 시작하면 보입니다.',
+const UNAVAILABLE: Record<Exclude<TabId, 'overview' | 'resources' | 'dependencies' | 'deployments'>, string> = {
+  instances: '인스턴스는 조회 API가 생기면 보입니다. instance·version 저장은 시작했습니다(ADR 0075).',
   errors: '오류 그룹은 errors 검색 API가 생기면 보입니다.',
   profiles: '프로파일은 profile 수집(Phase G1)과 함께 제공됩니다.',
-  deployments: '배포 marker와 버전 비교는 배포 이벤트 API(POST /deployments)가 생기면 보입니다.',
 };
 
 function isTab(v: string | null): v is TabId {
@@ -144,11 +145,21 @@ export function ServiceDetail() {
           ) : tab === 'dependencies' ? (
             <DependencyTabRoute org={org} svc={svc} win={win} ctx={ctx} refreshTick={refreshTick} />
           ) : (
-            <Red org={org} svc={svc} win={win} tab={tab} ctx={ctx} refreshTick={refreshTick} rangeText={formatRange(ctx.range, nowMs, ctx.timeZone)} />
+            <Red org={org} svc={svc} win={win} tab={tab} ctx={ctx} refreshTick={refreshTick} nowMs={nowMs} rangeText={formatRange(ctx.range, nowMs, ctx.timeZone)} />
           )}
         </>
       )}
-      {tab !== 'overview' && tab !== 'resources' && tab !== 'dependencies' && (
+      {svc !== null && tab === 'deployments' && (
+        <>
+          {svc.environment !== ctx.environment && ctx.environment !== null && (
+            <div className="mt-notice mt-notice--info" role="note">
+              이 서비스는 환경 <strong>{svc.environment}</strong>에 있습니다. 선택한 환경({ctx.environment})과 달라도 이 서비스의 기록을 보여줍니다.
+            </div>
+          )}
+          <DeploymentTab org={org} svc={svc} fromMs={fromMs} toMs={toMs} nowMs={nowMs} timeZone={ctx.timeZone} refreshTick={refreshTick} onRefresh={() => setRefreshTick((n) => n + 1)} />
+        </>
+      )}
+      {tab !== 'overview' && tab !== 'resources' && tab !== 'dependencies' && tab !== 'deployments' && (
         <EmptyState reason="planned" title="아직 제공되지 않습니다">
           {UNAVAILABLE[tab]}
         </EmptyState>
@@ -293,6 +304,7 @@ function Red({
   tab,
   ctx,
   refreshTick,
+  nowMs,
   rangeText,
 }: {
   org: string;
@@ -301,9 +313,11 @@ function Red({
   tab: TabId;
   ctx: InvestigationContext;
   refreshTick: number;
+  nowMs: number;
   rangeText: string;
 }) {
   const [params] = useSearchParams();
+  const navigate = useNavigate();
   const q = useRedQueries(org, svc, win, refreshTick);
   const all = Object.values(q);
   // 상태 우선순위(D05 §03): 실패 > partial > empty > 정상.
@@ -319,6 +333,13 @@ function Red({
   const loading = all.some((s) => s.status === 'loading');
   const fromMs = Date.parse(win.fromIso);
   const toMs = Date.parse(win.toIso);
+  // 개요 차트의 배포 표시선(ADR 0076). 조회가 실패하면 지난 표시선을 지금 것처럼 그리지 않는다
+  const deployments = useDeploymentMarkers(org, svc, fromMs, toMs, refreshTick, tab === 'overview');
+  const markers =
+    deployments.error === null
+      ? deploymentMarkers(deployments.data ?? [], svc.environment === '', nowMs, (d) => void navigate({ search: aroundDeploymentSearch(params, d.occurred_at, nowMs) }))
+      : [];
+  const markersTruncated = deployments.nextCursor !== null;
 
   const chart = combineStatus(seriesOf(q.chartCounts), win.chartStepSeconds);
   const total = combineStatus(seriesOf(q.totalCounts), win.rangeSeconds);
@@ -366,6 +387,7 @@ function Red({
           {DURATION_METRIC} histogram이 이 범위에 없습니다. OpenTelemetry HTTP 서버 계측이 켜져 있는지 확인하거나 시간 범위를 넓혀 보세요.
         </EmptyState>
       )}
+      {tab === 'overview' && <DeploymentStrip remote={deployments} timeZone={ctx.timeZone} nowMs={nowMs} fromMs={fromMs} withEnvironment={svc.environment === ''} />}
       {tab === 'overview' && !noSeries && (
         <div className="mt-red__cards">
           <RedCard
@@ -377,7 +399,7 @@ function Red({
             loading={q.totalCounts.status === 'loading'}
             chart={chartOr(
               q.chartCounts,
-              <MetricChart title="요청량" points={chart.requestsPerSecond} format={formatRate} unit=" req/s" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
+              <MetricChart markers={markers} markersTruncated={markersTruncated} title="요청량" points={chart.requestsPerSecond} format={formatRate} unit=" req/s" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
             )}
             chartLoading={q.chartCounts.status === 'loading'}
           />
@@ -390,7 +412,7 @@ function Red({
             loading={q.totalCounts.status === 'loading'}
             chart={chartOr(
               q.chartCounts,
-              <MetricChart title="오류율" points={chart.errorRate} format={formatPercent} unit="%" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
+              <MetricChart markers={markers} markersTruncated={markersTruncated} title="오류율" points={chart.errorRate} format={formatPercent} unit="%" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
             )}
             chartLoading={q.chartCounts.status === 'loading'}
           />
@@ -405,7 +427,7 @@ function Red({
             action={slowTraceAction(org, params, svc.service_id, q.totalP95.error === null ? p95Total : failedPoint, win)}
             chart={chartOr(
               q.chartP95,
-              <MetricChart title="p95 지연" points={p95Chart} format={formatMilliseconds} unit="" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
+              <MetricChart markers={markers} markersTruncated={markersTruncated} title="p95 지연" points={p95Chart} format={formatMilliseconds} unit="" fromMs={fromMs} toMs={toMs} timeZone={ctx.timeZone} />,
             )}
             chartLoading={q.chartP95.status === 'loading'}
           />
