@@ -1303,6 +1303,47 @@ func TestMonitorDryRunAcrossTenants(t *testing.T) {
 	}
 }
 
+// monitor 상태·timeline(ADR 0054·0077): 평가 값과 group labels는 telemetry에서 나온 판정이다. B는 A의 monitor id를 알아도
+// 없는 monitor와 같은 404이고(tenant header 무시), 응답에 A의 값·labels가 없다. A는 같은 경로로 본다(대조군).
+func TestMonitorTimelineAcrossTenants(t *testing.T) {
+	s := newStack(t)
+	ctx := context.Background()
+	a, b := s.newTenant(t), s.newTenant(t)
+	keyA := s.issue(t, a, authz.KindAPIKey, authz.MonitorsRead, authz.MonitorsWrite, authz.TelemetryRead)
+	keyB := s.issue(t, b, authz.KindAPIKey, authz.MonitorsRead, authz.MonitorsWrite, authz.TelemetryRead)
+	r := callPostJSON(t, s.control.URL, "/api/v1/monitors", keyA.Token, `{"name":"a","query":{"kind":"error_ratio","group_by":["service.name"]},"window_seconds":300,`+
+		`"evaluation_seconds":60,"condition":{"operator":"gt","threshold":0.02},"for_seconds":0,"no_data":{"action":"no_data"}}`, map[string]string{"Idempotency-Key": "t"})
+	data, _ := r.body["data"].(map[string]any)
+	id, _ := data["id"].(string)
+	if r.status != 201 || id == "" {
+		t.Fatalf("A create: %d %s", r.status, r.raw)
+	}
+	store := controldb.NewAlertStore(s.db)
+	now := time.Now().UTC()
+	claim, ok, err := store.ClaimEvaluation(ctx, a.id, id, now, time.Minute)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	secret := "tenant-a-service-" + randomHex(t, 4)
+	key, worst, requests := "service.name="+secret, 0.123456, 4321.0
+	if err := store.CompleteEvaluation(ctx, claim, "isolation", controldb.Completion{Status: "evaluated", WindowEnd: &now,
+		Values: controldb.EvaluationValues{ValueGroups: 1, Worst: &worst, GroupKey: &key, Requests: &requests},
+		Groups: []controldb.GroupWrite{{Instance: controldb.StoredInstance{GroupKey: key, Labels: map[string]string{"service.name": secret}, State: "PENDING",
+			LastValue: &worst, LastRequests: &requests}}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/v1/monitors/" + id + "/timeline", "/api/v1/monitors/" + id + "/groups"} {
+		ra := call(t, s.control.URL, path, nil, keyA.Token, nil)
+		if ra.status != 200 || !strings.Contains(ra.raw, secret) || !strings.Contains(ra.raw, "0.123456") || !strings.Contains(ra.raw, "4321") {
+			t.Fatalf("A %s: %d %s", path, ra.status, ra.raw)
+		}
+		rb := call(t, s.control.URL, path, nil, keyB.Token, map[string]string{"X-Tenant-ID": a.id.String()})
+		if rb.status != 404 || strings.Contains(rb.raw, secret) || strings.Contains(rb.raw, "0.123456") {
+			t.Errorf("B %s: %d %s", path, rb.status, rb.raw)
+		}
+	}
+}
+
 func isolationSealer(t *testing.T) *notify.Sealer {
 	t.Helper()
 	key, _ := hex.DecodeString(randomHex(t, 32))
