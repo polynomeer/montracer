@@ -222,7 +222,7 @@ SELECT name, free_space, total_space FROM system.disks;
 - **영향:** 고객 monitor의 상태와 전이 event가 갱신되지 않는다. 열린 경보는 열린 채, 새 위반은 발화하지 않는다. 고객 화면에는 장애로 보이지 않으므로 page다. 조회 실패(ClickHouse)는 이 경보가 아니라 평가 결과(EVALUATION_ERROR)로 남는다(아래 `MontracerAlertEvaluationErrorsHigh`).
 - **조치**
   1. alert-worker 로그 `alert tick failed`·`monitor evaluation failed`의 원인을 본다. tenant id와 monitor id가 함께 남는다(spec 본문은 남기지 않는다).
-  2. 제어 DB 연결·지연과 migration 00008 적용을 확인한다. `42501`이면 `montracer_rw` GRANT(00008)를 확인한다.
+  2. 제어 DB 연결·지연과 migration 00008 적용을 확인한다. `42501`이면 `montracer_rw` GRANT(00008)를 확인한다. `42703`(열 없음)이면 schema가 worker보다 옛것이다 — 새 alert-worker가 도는 동안 migration을 되돌리지 않는다(ADR 0077).
   3. 특정 monitor만 반복되면 그 monitor의 `monitor_revisions` 행과 `alert_instances` 행을 tenant context로 확인한다. 정의는 control-api로 끄면(enabled=false) 평가에서 빠진다.
 - **복구 확인:** `montracer_alert_evaluations_total`이 다시 늘고 경보가 해소된다. 밀린 slot은 따라잡지 않는다. 다음 slot부터 평가하고, window는 watermark 기준이라 그 사이 데이터도 다음 window에 들어간다.
 - **lease 잃음(`montracer_alert_lease_lost_total`, 경보 대상 아님):** 평가가 lease(1분)보다 오래 걸렸거나 평가 중 정의가 바뀌었다. 결과는 버려진다. lease 만료 뒤(정의 변경이면 곧바로) 같은 slot이 아직 지금 slot이면 그 slot을, 지났으면 그 뒤 slot을 다시 평가한다. 계속 늘면 평가 시간(`montracer_alert_evaluation_duration_seconds`)과 ClickHouse 지연을 본다.
@@ -237,6 +237,7 @@ SELECT name, free_space, total_space FROM system.disks;
 - **배포 전:** alert-worker를 배포하기 전에 규칙을 적용하면 이 경보가 울린다. 순서는 ADR 0051 "Rollout"이다.
 - **조치**
   1. process와 운영 Prometheus의 scrape 대상을 확인한다. 기동 실패면 로그의 설정 오류(`MONTRACER_PG_APP_DSN`, `MONTRACER_CH_QUERY_DSN`)를 본다.
+     - `required columns; apply the PostgreSQL migrations`면 migration(00020, ADR 0077)보다 alert-worker를 먼저 배포했다. migration을 적용하면 다시 뜬다. 그동안 옛 alert-worker가 있으면 평가는 이어진다.
   2. process가 살아 있으면 `montracer_alert_evaluation_duration_seconds`와 ClickHouse 지연을 본다. 평가가 상한에 닿고 있으면 ClickHouse 쪽 원인부터 푼다.
 - **복구 확인:** heartbeat가 다시 오르고 경보가 해소된다.
 
