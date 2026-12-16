@@ -177,3 +177,7 @@ control-api의 `MONTRACER_CH_QUERY_DSN`을 비우면 dry-run이 꺼진다(`dry_r
   - P1 2건 반영: interactive 결과 행 예산으로 series 7개 초과 시 늘 실패, ClickHouse 장애 시 control-api 기동 실패
   - P2 7건 반영: warm-up, stream 교체 partial, group key 충돌, CPU·응답 크기, 비교 시험 범위, 지표, 문서
   - 재검토 P2 3건 반영: gauge 교체를 partial로 표시, 1초 미만 실행 예산이 무제한이 됨, 연결 시도가 lock을 오래 잡음
+
+## 변경 이력
+
+- 2026-12-16 (ADR 0077): §2 결과에 앞 10개 group의 값 시계열(`series`, 최대 288칸, 칸마다 조건 방향의 가장 나쁜 값)과 `worst_value`를 더하기로 했다. group 순서는 발화 시간이 같으면 key 순이 아니라 조건 방향으로 나쁜 값 순이다. 저장소 조회와 받아들이는 합치기 상한은 그대로이고, 고른 group만 다시 합친다(최대 두 배).
