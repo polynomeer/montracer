@@ -55,6 +55,10 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("control db: %w", err)
 	}
 	defer db.Close()
+	// migration이 먼저다(ADR 0077 §5). 열이 없으면 완료가 늘 실패하면서 lease로 옛 worker까지 막으므로 뜨지 않는다
+	if err := controldb.NewAlertStore(db).CheckSchema(startCtx); err != nil {
+		return err
+	}
 	store, err := telemetrystore.OpenQuery(startCtx, os.Getenv("MONTRACER_CH_QUERY_DSN"))
 	if err != nil {
 		return fmt.Errorf("clickhouse query: %w", err)
