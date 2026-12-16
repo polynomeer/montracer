@@ -50,6 +50,8 @@ type StoredInstance struct {
 	LastValue      *float64
 	LastReason     *string
 	StateSince     *time.Time // 지금 상태가 된 시각(ADR 0073). 기존 행은 nil
+	// LastRequests는 LastValue를 낸 평가의 요청 수다(error_ratio, ADR 0077). 쓰기만 한다 — 평가에 쓰지 않으므로 claim은 읽지 않는다.
+	LastRequests *float64
 }
 
 // Claim은 lease를 잡은 평가 한 건이다.
@@ -85,7 +87,45 @@ type Completion struct {
 	WindowStart *time.Time
 	WindowEnd   *time.Time
 	Groups      []GroupWrite
+	Values      EvaluationValues
 	Duration    time.Duration
+}
+
+// EvaluationValues는 평가를 대표하는 값이다(ADR 0077 §3). 값 있는 group이 없으면 ValueGroups는 0이고 NoValueReason이 있다.
+type EvaluationValues struct {
+	ValueGroups   int
+	Worst         *float64
+	GroupKey      *string // 원문 key. 저장은 해시다
+	Requests      *float64
+	Partial       bool
+	NoValueReason string
+}
+
+// evaluationColumns는 이 worker가 쓰는 열 중 나중에 더한 것이다(표 → 열).
+var evaluationColumns = map[string][]string{
+	"monitor_evaluations": {"value_groups", "worst_value", "rep_group_hash", "rep_requests", "worst_partial", "no_value_reason"},
+	"alert_instances":     {"state_since", "last_requests"},
+}
+
+// CheckSchema는 평가 결과를 쓸 열이 있는지 본다(migration이 먼저, ADR 0077 §5). 없으면 오류다.
+// 없는 채로 돌면 lease를 잡은 뒤 완료가 늘 실패해, 같은 slot을 평가할 수 있는 옛 worker까지 막는다.
+func (s *AlertStore) CheckSchema(ctx context.Context) error { return s.checkColumns(ctx, evaluationColumns) }
+
+func (s *AlertStore) checkColumns(ctx context.Context, tables map[string][]string) error {
+	return s.db.inTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		for table, want := range tables {
+			var n int
+			if err := tx.QueryRow(ctx, `
+				SELECT count(*) FROM pg_attribute
+				WHERE attrelid = to_regclass($1) AND attname::text = ANY($2) AND attnum > 0 AND NOT attisdropped`, table, want).Scan(&n); err != nil {
+				return classify("check alert schema", err)
+			}
+			if n != len(want) {
+				return fmt.Errorf("controldb: table %s has %d of %d required columns; apply the PostgreSQL migrations before starting alert-worker", table, n, len(want))
+			}
+		}
+		return nil
+	})
 }
 
 // AlertStore는 alert-worker 저장소다.
@@ -290,10 +330,26 @@ func (s *AlertStore) CompleteEvaluation(ctx context.Context, c Claim, worker str
 		if r.Reason != "" {
 			reason = &r.Reason
 		}
+		v := r.Values
+		var (
+			repHash, noValue *string
+			partial          *bool
+		)
+		if v.GroupKey != nil {
+			h := GroupHash(*v.GroupKey)
+			repHash = &h
+		}
+		if v.Worst != nil {
+			partial = &v.Partial
+		} else if v.NoValueReason != "" {
+			noValue = &v.NoValueReason
+		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO monitor_evaluations (tenant_id, monitor_id, slot_start, revision, status, reason, window_start, window_end, groups, alerting, worker, duration_ms)
-			VALUES (app_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-			c.MonitorID, c.Slot, c.Revision, r.Status, reason, r.WindowStart, r.WindowEnd, len(r.Groups), alerting, worker, r.Duration.Milliseconds()); err != nil {
+			INSERT INTO monitor_evaluations (tenant_id, monitor_id, slot_start, revision, status, reason, window_start, window_end, groups, alerting, worker, duration_ms,
+				value_groups, worst_value, rep_group_hash, rep_requests, worst_partial, no_value_reason)
+			VALUES (app_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+			c.MonitorID, c.Slot, c.Revision, r.Status, reason, r.WindowStart, r.WindowEnd, len(r.Groups), alerting, worker, r.Duration.Milliseconds(),
+			v.ValueGroups, v.Worst, repHash, v.Requests, partial, noValue); err != nil {
 			return classify("insert monitor evaluation", err)
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM monitor_evaluations WHERE monitor_id = $1 AND slot_start < $2`, c.MonitorID, c.Slot.Add(-EvaluationRetention)); err != nil {
@@ -310,16 +366,16 @@ func writeInstance(ctx context.Context, tx pgx.Tx, c Claim, in StoredInstance) e
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO alert_instances (tenant_id, monitor_id, group_hash, labels, revision, state, episode_id, episode_reason,
-			violation_since, nodata_since, ok_streak, last_window_end, last_value, last_reason, state_since)
-		VALUES (app_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			violation_since, nodata_since, ok_streak, last_window_end, last_value, last_reason, state_since, last_requests)
+		VALUES (app_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		ON CONFLICT (tenant_id, monitor_id, group_hash) DO UPDATE SET
 			labels = EXCLUDED.labels, revision = EXCLUDED.revision, state = EXCLUDED.state, episode_id = EXCLUDED.episode_id,
 			episode_reason = EXCLUDED.episode_reason, violation_since = EXCLUDED.violation_since, nodata_since = EXCLUDED.nodata_since,
 			ok_streak = EXCLUDED.ok_streak, last_window_end = EXCLUDED.last_window_end, last_value = EXCLUDED.last_value,
-			last_reason = EXCLUDED.last_reason, state_since = EXCLUDED.state_since,
+			last_reason = EXCLUDED.last_reason, state_since = EXCLUDED.state_since, last_requests = EXCLUDED.last_requests,
 			version = alert_instances.version + 1, updated_at = now()`,
 		c.MonitorID, GroupHash(in.GroupKey), labels, c.Revision, in.State, in.EpisodeID, in.EpisodeReason,
-		in.ViolationSince, in.NoDataSince, in.OKStreak, in.LastWindowEnd, in.LastValue, in.LastReason, utcPtr(in.StateSince)); err != nil {
+		in.ViolationSince, in.NoDataSince, in.OKStreak, in.LastWindowEnd, in.LastValue, in.LastReason, utcPtr(in.StateSince), in.LastRequests); err != nil {
 		return classify("upsert alert instance", err)
 	}
 	return nil

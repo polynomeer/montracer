@@ -53,12 +53,12 @@ func TestMonitorGroupsAndTimeline(t *testing.T) {
 	h := monitorHandler(t, store, principals{"dev": user(t, authz.RoleDeveloper), "viewer": user(t, authz.RoleViewer)})
 	id := createdMonitor(t, h)
 	reason, ep := "below_minimum_requests", "0b6c2b4e-6f4f-4a52-9a0f-6f6f2b1f9f01"
-	since := now.Add(-10 * time.Minute)
+	since, requests := now.Add(-10*time.Minute), 37.0
 	store.groups = []controldb.GroupState{{GroupHash: "h1", Labels: map[string]string{"service.name": "checkout"}, State: "NO_DATA", NoDataSince: &since,
-		LastReason: &reason, EpisodeID: &ep, UpdatedAt: now}}
+		LastReason: &reason, EpisodeID: &ep, UpdatedAt: now, LastRequests: &requests}}
 	rec := do(t, h, http.MethodGet, "/api/v1/monitors/"+id+"/groups", "dev", "", nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"last_value":null`) || !strings.Contains(rec.Body.String(), `"last_reason":"below_minimum_requests"`) ||
-		!strings.Contains(rec.Body.String(), `"truncated":false`) {
+		!strings.Contains(rec.Body.String(), `"truncated":false`) || !strings.Contains(rec.Body.String(), `"last_requests":37`) {
 		t.Errorf("groups: %d %s", rec.Code, rec.Body)
 	}
 	to := "add"
@@ -133,5 +133,57 @@ func TestMonitorStatusForbiddenForRestrictedKeys(t *testing.T) {
 				t.Errorf("%s %s: %d, want %d", c.token, path, rec.Code, want)
 			}
 		}
+	}
+}
+
+// 값 시계열(ADR 0077): 지난 revision도 값의 정의가 같으면 comparable이고 그때의 임계값을 준다. 읽지 못하는 정의는 operator가 null이고
+// comparable이 아니다. 값을 기록하지 않은 행은 unrecorded, 지금 상태가 없는 group의 labels는 null이다.
+func TestMonitorTimelineValues(t *testing.T) {
+	store := newFakeMonitors()
+	h := monitorHandler(t, store, principals{"dev": user(t, authz.RoleDeveloper)})
+	id := createdMonitor(t, h)
+	def := func(threshold string) []byte {
+		return []byte(`{"name":"m","query":{"kind":"error_ratio","group_by":["service.name"]},"window_seconds":300,"evaluation_seconds":60,` +
+			`"condition":{"operator":"gt","threshold":` + threshold + `},"for_seconds":0,"no_data":{"action":"no_data"}}`)
+	}
+	one, zero, value, requests, partial := 1, 0, 0.05, 1200.0, true
+	live, gone, reason := strings.Repeat("a", 64), strings.Repeat("b", 64), "below_minimum_requests"
+	row := func(minutes int, rev int64) controldb.EvaluationValueRow {
+		end := now.Add(-time.Duration(minutes) * time.Minute)
+		return controldb.EvaluationValueRow{Slot: end, Revision: rev, Status: "evaluated", WindowEnd: &end}
+	}
+	unrecorded, broken, below, good := row(50, 1), row(40, 2), row(30, 3), row(10, 4)
+	broken.Status, broken.ValueGroups, broken.Reason = "error", &zero, &reason
+	below.ValueGroups, below.Reason, below.GroupHash, below.Requests = &zero, &reason, &gone, &requests
+	good.ValueGroups, good.Worst, good.GroupHash, good.Requests, good.Partial = &one, &value, &live, &requests, &partial
+	store.timeline = controldb.MonitorTimeline{Values: controldb.TimelineValues{
+		Rows:  []controldb.EvaluationValueRow{unrecorded, broken, below, good},
+		Specs: map[int64][]byte{1: def("0.5"), 2: []byte(`{"not":"a spec"}`), 3: def("0.1"), 4: def("0.02")}, Current: 4,
+		Labels: map[string]map[string]string{live: {"service.name": "checkout"}}}}
+	rec := do(t, h, http.MethodGet, "/api/v1/monitors/"+id+"/timeline", "dev", "", nil)
+	var tl struct {
+		Data TimelineItem `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tl); err != nil || rec.Code != http.StatusOK || tl.Data.Values == nil {
+		t.Fatalf("timeline: %d %s", rec.Code, rec.Body)
+	}
+	v := tl.Data.Values
+	if len(v.Points) != 3 || len(v.Unrecorded) != 1 || len(v.Revisions) != 4 || v.Truncated || v.BucketSeconds != 300 {
+		t.Fatalf("values = %+v", v)
+	}
+	if r := v.Revisions; !r[0].Comparable || *r[0].Threshold != 0.5 || r[1].Comparable || r[1].Operator != nil || !r[2].Comparable || *r[3].Threshold != 0.02 {
+		t.Errorf("revisions = %+v", r)
+	}
+	if p := v.Points[0]; p.Errors != 1 || p.Value != nil || p.GroupHash != nil {
+		t.Errorf("error point = %+v", p)
+	}
+	if p := v.Points[1]; p.Value != nil || *p.Reason != reason || *p.Requests != 1200 || p.Labels != nil || *p.GroupHash != gone {
+		t.Errorf("below minimum point = %+v", p)
+	}
+	if p := v.Points[2]; *p.Value != 0.05 || !p.Partial || p.Labels["service.name"] != "checkout" || p.Reason != nil || p.Revision != 4 {
+		t.Errorf("value point = %+v", p)
+	}
+	if !strings.Contains(rec.Body.String(), `"labels":null`) {
+		t.Error("missing group labels must be null")
 	}
 }

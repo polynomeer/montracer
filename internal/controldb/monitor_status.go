@@ -69,6 +69,7 @@ type GroupState struct {
 	LastReason     *string
 	UpdatedAt      time.Time
 	StateSince     *time.Time // 이 상태가 된 시각(ADR 0073). 이 열 전의 행은 nil
+	LastRequests   *float64   // LastValue(또는 LastReason)를 낸 평가의 요청 수(error_ratio, ADR 0077)
 }
 
 // Transition은 outbox의 상태 전이 event 하나다(alert.state_changed).
@@ -109,7 +110,38 @@ type MonitorTimeline struct {
 	EvaluationsTruncated   bool
 	TransitionsTruncated   bool
 	NotificationsTruncated bool
+	Values                 TimelineValues
 }
+
+// TimelineValues는 값 시계열의 재료다(ADR 0077 §3). 줄이는 일은 alerting.ReduceTimeline이 한다.
+type TimelineValues struct {
+	// Rows는 기간 전체의 평가 기록이다(시간순, 상한 없이 — 최대 7일 × 30초 = 20,160행이고 가벼운 열만 읽는다).
+	// 앞에 timelineLookback만큼 더 있다: 범위 첫 평가가 이미 판정한 window의 반복인지 알기 위해서다.
+	Rows []EvaluationValueRow
+	// Specs는 Rows에 나온 revision과 지금 revision의 저장된 정의다.
+	Specs   map[int64][]byte
+	Current int64
+	// Labels는 Rows의 대표 group 중 지금도 상태가 있는 것의 labels다.
+	Labels map[string]map[string]string
+}
+
+// EvaluationValueRow는 monitor_evaluations의 값 열이다. ValueGroups가 nil이면 값을 기록하지 않는 worker가 쓴 행이다.
+type EvaluationValueRow struct {
+	Slot        time.Time
+	Revision    int64
+	Status      string
+	WindowEnd   *time.Time
+	ValueGroups *int
+	Worst       *float64
+	GroupHash   *string
+	Requests    *float64
+	Partial     *bool
+	Reason      *string
+}
+
+// timelineLookback은 반복 window를 알아보려고 범위 앞에서 더 읽는 기간이다. watermark가 이보다 오래 멈추면 결측이라
+// 같은 window를 다시 평가하지 않는다(alerting.StaleAfter 10분).
+const timelineLookback = 11 * time.Minute
 
 func staleAfter(evaluationSeconds int) time.Duration {
 	return max(3*time.Duration(evaluationSeconds)*time.Second, 5*time.Minute)
@@ -299,7 +331,7 @@ func (s *MonitorStore) MonitorGroups(ctx context.Context, p authz.Principal, id 
 		}
 		rows, err := tx.Query(ctx, `
 			SELECT ai.group_hash, ai.labels, ai.state, ai.episode_id::text, ai.episode_reason, ai.violation_since, ai.nodata_since,
-			       ai.last_window_end, ai.last_value, ai.last_reason, ai.updated_at, ai.state_since
+			       ai.last_window_end, ai.last_value, ai.last_reason, ai.updated_at, ai.state_since, ai.last_requests
 			FROM alert_instances ai JOIN monitor_schedule s ON s.monitor_id = ai.monitor_id AND s.revision = ai.revision
 			WHERE ai.monitor_id = $1
 			ORDER BY CASE ai.state WHEN 'ALERT' THEN 0 WHEN 'EVALUATION_ERROR' THEN 1 WHEN 'NO_DATA' THEN 2 WHEN 'RECOVERING' THEN 3 WHEN 'PENDING' THEN 4 ELSE 5 END,
@@ -315,7 +347,7 @@ func (s *MonitorStore) MonitorGroups(ctx context.Context, p authz.Principal, id 
 				labels []byte
 			)
 			if err := rows.Scan(&g.GroupHash, &labels, &g.State, &g.EpisodeID, &g.EpisodeReason, &g.ViolationSince, &g.NoDataSince,
-				&g.LastWindowEnd, &g.LastValue, &g.LastReason, &g.UpdatedAt, &g.StateSince); err != nil {
+				&g.LastWindowEnd, &g.LastValue, &g.LastReason, &g.UpdatedAt, &g.StateSince, &g.LastRequests); err != nil {
 				return classify("scan monitor group", err)
 			}
 			var stored struct {
@@ -376,6 +408,9 @@ func (s *MonitorStore) MonitorTimelineFor(ctx context.Context, p authz.Principal
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return classify("select evaluations", err)
+		}
+		if tl.Values, err = timelineValues(ctx, tx, id, from, to); err != nil {
+			return err
 		}
 		rows, err = tx.Query(ctx, `
 			SELECT occurred_at, payload FROM outbox
@@ -447,6 +482,93 @@ func (s *MonitorStore) MonitorTimelineFor(ctx context.Context, p authz.Principal
 	tl.Transitions, tl.TransitionsTruncated = trimReverse(tl.Transitions)
 	tl.Notifications, tl.NotificationsTruncated = trimReverse(tl.Notifications)
 	return tl, nil
+}
+
+// timelineValues는 값 시계열의 재료를 읽는다(tenant 트랜잭션 안).
+func timelineValues(ctx context.Context, tx pgx.Tx, id string, from, to time.Time) (TimelineValues, error) {
+	out := TimelineValues{Specs: map[int64][]byte{}, Labels: map[string]map[string]string{}}
+	rows, err := tx.Query(ctx, `
+		SELECT slot_start, revision, status, window_end, value_groups, worst_value, rep_group_hash, rep_requests, worst_partial, no_value_reason
+		FROM monitor_evaluations WHERE monitor_id = $1 AND slot_start >= $2 AND slot_start < $3 ORDER BY slot_start`, id, from.Add(-timelineLookback), to)
+	if err != nil {
+		return out, classify("select evaluation values", err)
+	}
+	revisions, hashes := map[int64]bool{}, map[string]bool{}
+	for rows.Next() {
+		var r EvaluationValueRow
+		if err := rows.Scan(&r.Slot, &r.Revision, &r.Status, &r.WindowEnd, &r.ValueGroups, &r.Worst, &r.GroupHash, &r.Requests, &r.Partial, &r.Reason); err != nil {
+			rows.Close()
+			return out, classify("scan evaluation value", err)
+		}
+		revisions[r.Revision] = true
+		if r.GroupHash != nil {
+			hashes[*r.GroupHash] = true
+		}
+		out.Rows = append(out.Rows, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, classify("select evaluation values", err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT revision FROM monitors WHERE id = $1`, id).Scan(&out.Current); err != nil {
+		return out, classify("select monitor revision", err)
+	}
+	revisions[out.Current] = true
+	ids := make([]int64, 0, len(revisions))
+	for r := range revisions {
+		ids = append(ids, r)
+	}
+	rows, err = tx.Query(ctx, `SELECT revision, spec FROM monitor_revisions WHERE monitor_id = $1 AND revision = ANY($2::bigint[])`, id, ids)
+	if err != nil {
+		return out, classify("select monitor revisions", err)
+	}
+	for rows.Next() {
+		var (
+			rev  int64
+			spec []byte
+		)
+		if err := rows.Scan(&rev, &spec); err != nil {
+			rows.Close()
+			return out, classify("scan monitor revision", err)
+		}
+		out.Specs[rev] = spec
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, classify("select monitor revisions", err)
+	}
+	if len(hashes) == 0 {
+		return out, nil
+	}
+	hs := make([]string, 0, len(hashes))
+	for h := range hashes {
+		hs = append(hs, h)
+	}
+	rows, err = tx.Query(ctx, `SELECT group_hash, labels FROM alert_instances WHERE monitor_id = $1 AND group_hash = ANY($2::text[])`, id, hs)
+	if err != nil {
+		return out, classify("select representative labels", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			hash string
+			raw  []byte
+		)
+		if err := rows.Scan(&hash, &raw); err != nil {
+			return out, classify("scan representative labels", err)
+		}
+		var stored struct {
+			Labels map[string]string `json:"labels"`
+		}
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return out, fmt.Errorf("controldb: alert instance labels: %w", err)
+		}
+		if stored.Labels == nil {
+			stored.Labels = map[string]string{}
+		}
+		out.Labels[hash] = stored.Labels
+	}
+	return out, classify("select representative labels", rows.Err())
 }
 
 // trimReverse는 최근순으로 읽은 MonitorTimelineMax+1개를 상한으로 자르고 시간순으로 뒤집는다.

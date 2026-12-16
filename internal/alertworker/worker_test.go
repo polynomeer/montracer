@@ -209,7 +209,8 @@ func TestStaleWatermarkIsNoData(t *testing.T) {
 	if _, err := w.Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if c := store.completed[0]; c.Status != "no_data" || c.Reason != "stale_watermark" || c.Groups[0].Instance.State != "NO_DATA" || c.WindowEnd != nil {
+	if c := store.completed[0]; c.Status != "no_data" || c.Reason != "stale_watermark" || c.Groups[0].Instance.State != "NO_DATA" || c.WindowEnd != nil ||
+		c.Values.ValueGroups != 0 || c.Values.Worst != nil || c.Values.NoValueReason != "stale_watermark" || c.Values.GroupKey != nil {
 		t.Errorf("completion = %+v", c)
 	}
 }
@@ -237,7 +238,7 @@ func TestInvalidStoredSpec(t *testing.T) {
 	since := t0.Add(-time.Hour)
 	store := &fakeStore{spec: []byte(`{"not":"a spec"}`), instances: []controldb.StoredInstance{{
 		GroupKey: "", Labels: map[string]string{}, State: "ALERT", EpisodeID: &episode, EpisodeReason: &reason,
-		ViolationSince: &since, OKStreak: 1, LastValue: &v,
+		ViolationSince: &since, OKStreak: 1, LastValue: &v, LastRequests: &v,
 	}}}
 	w := newWorker(t, store, &fakeMetrics{watermark: t0}, &clock, &counter{})
 	if _, err := w.Tick(context.Background()); err != nil {
@@ -246,6 +247,9 @@ func TestInvalidStoredSpec(t *testing.T) {
 	c := store.completed[0]
 	if c.Status != "error" || c.Reason != "invalid_spec" || len(c.Groups) != 1 {
 		t.Fatalf("completion = %+v", c)
+	}
+	if c.Values.ValueGroups != 0 || c.Values.NoValueReason != "invalid_spec" || c.Groups[0].Instance.LastRequests != nil {
+		t.Errorf("values = %+v, last requests = %v", c.Values, c.Groups[0].Instance.LastRequests)
 	}
 	g := c.Groups[0]
 	if !g.Changed || g.From != "ALERT" || g.To != "EVALUATION_ERROR" || g.Instance.LastValue != nil || g.Instance.OKStreak != 0 ||
@@ -325,5 +329,37 @@ func TestStoredInstanceKeepsStateSince(t *testing.T) {
 	prev, _ := fromStored([]controldb.StoredInstance{s, {GroupKey: "old", State: "OK"}})
 	if prev["k"].StateSince == nil || !prev["k"].StateSince.Equal(since) || prev["old"].StateSince != nil {
 		t.Fatalf("fromStored: %+v", prev)
+	}
+}
+
+// 평가 기록의 값(ADR 0077): 판정한 값과 요청 수를 남긴다. 최소 요청 미달이면 값 대신 사유와 그 요청 수다.
+func TestCompletionKeepsEvaluatedValue(t *testing.T) {
+	clock := t0
+	store := &fakeStore{spec: canonical(t)}
+	metrics := &fakeMetrics{total: 1000, watermark: t0}
+	w := newWorker(t, store, metrics, &clock, &counter{})
+	if _, err := w.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c := store.completed[0]
+	if v := c.Values; v.ValueGroups != 1 || v.Worst == nil || *v.Worst != *c.Groups[0].Instance.LastValue || v.Requests == nil || *v.Requests != 1000 ||
+		v.GroupKey == nil || *v.GroupKey != "" || v.NoValueReason != "" {
+		t.Errorf("values = %+v", v)
+	}
+	if r := c.Groups[0].Instance.LastRequests; r == nil || *r != 1000 {
+		t.Errorf("last requests = %v", r)
+	}
+	metrics.total = 37
+	clock = t0.Add(time.Minute)
+	metrics.watermark = clock
+	if _, err := w.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c = store.completed[1]
+	if v := c.Values; v.ValueGroups != 0 || v.Worst != nil || v.NoValueReason != "below_minimum_requests" || v.Requests == nil || *v.Requests != 37 {
+		t.Errorf("below minimum = %+v", v)
+	}
+	if r := c.Groups[0].Instance.LastRequests; r == nil || *r != 37 || c.Groups[0].Instance.LastValue != nil {
+		t.Errorf("last requests = %v", r)
 	}
 }

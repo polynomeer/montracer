@@ -254,6 +254,9 @@ func (w *Worker) compute(ctx context.Context, claim controldb.Claim, now time.Ti
 		episodes[s.GroupKey] = s.EpisodeID
 	}
 	c := completionFor(ev, episodes, in.Window)
+	rep := alerting.Represent(spec.Condition, ev)
+	c.Values = controldb.EvaluationValues{ValueGroups: rep.ValueGroups, Worst: rep.Worst, GroupKey: rep.GroupKey, Requests: rep.Requests,
+		Partial: rep.Partial, NoValueReason: rep.Reason}
 	// 사건이 열리면 이 revision 정의의 policy로 알림을 쌓는다(같은 트랜잭션, ADR 0053)
 	c.PolicyID, c.MonitorName = spec.NotificationPolicyID, spec.Name
 	return c, countChanged(c), nil
@@ -273,10 +276,10 @@ func countChanged(c controldb.Completion) int {
 // 사건과 위반 시작은 유지하고 복구 연속은 끊는다(조회 실패와 같은 규칙, ADR 0050 §4).
 func invalidSpec(ins []controldb.StoredInstance) controldb.Completion {
 	const reason = "invalid_spec"
-	c := controldb.Completion{Status: alerting.MonitorError, Reason: reason}
+	c := controldb.Completion{Status: alerting.MonitorError, Reason: reason, Values: controldb.EvaluationValues{NoValueReason: reason}}
 	for _, s := range ins {
 		next := s
-		next.State, next.OKStreak, next.LastValue = string(alerting.StateEvaluationError), 0, nil
+		next.State, next.OKStreak, next.LastValue, next.LastRequests = string(alerting.StateEvaluationError), 0, nil, nil
 		r := reason
 		next.LastReason = &r
 		c.Groups = append(c.Groups, controldb.GroupWrite{
@@ -327,7 +330,7 @@ func toStored(g alerting.GroupEval, episode *string) controldb.StoredInstance {
 	s := controldb.StoredInstance{
 		GroupKey: g.Key, Labels: g.Labels, State: string(n.State), EpisodeID: episode,
 		ViolationSince: n.ViolationSince, NoDataSince: n.NoDataSince, OKStreak: n.OKStreak, LastWindowEnd: n.LastWindowEnd,
-		LastValue: g.Value, StateSince: n.StateSince,
+		LastValue: g.Value, LastRequests: g.Total, StateSince: n.StateSince,
 	}
 	if s.Labels == nil {
 		s.Labels = map[string]string{}

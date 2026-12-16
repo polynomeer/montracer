@@ -20,11 +20,14 @@ import (
 const (
 	// DryRunRange는 다시 평가할 기간이다(평가 시점 = window 끝이 이 안에 있다).
 	DryRunRange = 24 * time.Hour
-	// DryRunMaxGroups는 응답에 담는 group 수다. 발화 시간이 긴 순이고 나머지는 수만 센다.
+	// DryRunMaxGroups는 응답에 담는 group 수다(발화 시간 → 나쁜 값 → key 순). 나머지는 수만 센다.
 	DryRunMaxGroups = 100
+	// DryRunSeriesGroups는 값 시계열을 담는 group 수다(같은 순서로 앞에서부터, ADR 0077 §2).
+	DryRunSeriesGroups = 10
 	// DryRunMaxBuckets는 받는 1분 bucket 수의 상한이다(조회 비용·응답 시간). 넘으면 dry-run을 하지 않는다.
 	DryRunMaxBuckets = 200_000
 	// DryRunMaxMerges는 평가 시점 × window의 bucket 합치기 횟수 상한이다(긴 window × 많은 series).
+	// 첫 통과에만 건다. 시계열을 담을 group은 다시 합치므로 실제 횟수는 최대 두 배다(ADR 0077 §2).
 	DryRunMaxMerges = 10_000_000
 )
 
@@ -113,9 +116,11 @@ type DryRunGroup struct {
 	Partial          int               `json:"partial"`        // 일부 window만으로 계산한 시점 수
 	FirstValueAt     *time.Time        `json:"first_value_at"` // 처음 값이 있던 window 끝
 	MaxValue         *float64          `json:"max_value"`      // 기간 중 가장 큰 값(임계값과 비교해 보기)
+	WorstValue       *float64          `json:"worst_value"`    // 조건 방향으로 가장 나쁜 값(lt·lte면 최소)
 	LastValue        *float64          `json:"last_value"`     // 마지막 시점의 값
 	LastReason       string            `json:"last_reason"`    // 마지막 시점에 값이 없던 이유
 	Transitions      int               `json:"transitions"`    // 상태 전이 수(사건 열림·닫힘 포함)
+	Series           *ValueSeries      `json:"series"`         // 값 시계열. 앞 DryRunSeriesGroups개 group에만 있다
 }
 
 // DryRunMaxIntervals는 group 하나에 담는 구간 수다(flapping이면 수백 개가 된다).
@@ -176,6 +181,8 @@ func DryRun(ctx context.Context, s monitor.Spec, p DryRunPlan, minute []telemetr
 		index  int // Intervals 안 위치, 생략했으면 -1
 	}
 	open := map[string]openEpisode{}
+	firstSeen := map[string]int{}  // group이 처음 나타난 평가 시점(warm-up 포함)
+	failed := make(map[int]string) // monitor 수준 오류였던 평가 시점 → 사유(모든 group에 적용된다)
 	group := func(g GroupEval) *DryRunGroup {
 		r := groups[g.Key]
 		if r == nil {
@@ -199,6 +206,9 @@ func DryRun(ctx context.Context, s monitor.Spec, p DryRunPlan, minute []telemetr
 			}
 		}
 		ev := Evaluate(s, prev, labels, Input{Window: Window{Start: start, End: end}, WindowStatus: WindowOK, Result: Compute(s, merged)}, end)
+		if ev.Status == MonitorError {
+			failed[i] = ev.Reason
+		}
 		if report {
 			res.Evaluations++
 			switch ev.Status {
@@ -212,6 +222,9 @@ func DryRun(ctx context.Context, s monitor.Spec, p DryRunPlan, minute []telemetr
 		}
 		for _, g := range ev.Groups {
 			prev[g.Key], labels[g.Key] = g.Next, g.Labels
+			if _, ok := firstSeen[g.Key]; !ok {
+				firstSeen[g.Key] = i
+			}
 			t := g.Transition
 			if t.Closed {
 				if o, ok := open[g.Key]; ok {
@@ -256,6 +269,9 @@ func DryRun(ctx context.Context, s monitor.Spec, p DryRunPlan, minute []telemetr
 				if r.MaxValue == nil || v > *r.MaxValue {
 					r.MaxValue = &v
 				}
+				if r.WorstValue == nil || worse(s.Condition, v, *r.WorstValue) {
+					r.WorstValue = &v
+				}
 			} else {
 				r.LastValue, r.LastReason = nil, g.Reason
 				if g.Outcome == OutcomeNoData {
@@ -283,6 +299,14 @@ func DryRun(ctx context.Context, s monitor.Spec, p DryRunPlan, minute []telemetr
 		if all[i].FiringSeconds != all[j].FiringSeconds {
 			return all[i].FiringSeconds > all[j].FiringSeconds
 		}
+		// 발화가 없으면(임계값이 너무 높으면) 모두 동점이다. 임계값에 가까운 group이 앞에 오게 한다(값 없는 group은 뒤)
+		a, b := all[i].WorstValue, all[j].WorstValue
+		if (a == nil) != (b == nil) {
+			return a != nil
+		}
+		if a != nil && *a != *b {
+			return worse(s.Condition, *a, *b)
+		}
 		return all[i].Key < all[j].Key
 	})
 	res.GroupsTotal = len(all)
@@ -291,7 +315,77 @@ func DryRun(ctx context.Context, s monitor.Spec, p DryRunPlan, minute []telemetr
 		all = all[:DryRunMaxGroups]
 	}
 	res.Groups = all
+	if err := addSeries(ctx, s, p, series, firstSeen, failed, res.Groups[:min(len(res.Groups), DryRunSeriesGroups)]); err != nil {
+		return DryRunResult{}, err
+	}
 	return res, nil
+}
+
+// addSeries는 고른 group들의 값 시계열을 만든다(ADR 0077 §2). 담을 group은 첫 통과가 끝나야 정해지고, 모든 group의 칸을
+// 들고 있으면 series가 많을 때 메모리가 크다. 그래서 고른 group의 series만 같은 함수로 다시 합친다.
+//   - monitor 수준 오류 시점은 그 group이 아직 나타나기 전이어도 오류다.
+//   - 그 밖에 나타나기 전 시점은 no_data, 나타난 뒤 결과가 없으면 group_missing이다(Evaluate와 같다).
+func addSeries(ctx context.Context, s monitor.Spec, p DryRunPlan, all []series, firstSeen map[string]int, failed map[int]string, groups []DryRunGroup) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	at := map[string]int{}
+	for i := range groups {
+		at[groups[i].Key] = i
+	}
+	var picked []series
+	for _, sr := range all {
+		if _, ok := at[sr.groupKey(s)]; ok {
+			picked = append(picked, sr)
+		}
+	}
+	first := sort.Search(len(p.Ends), func(i int) bool { return !p.Ends[i].Before(p.ReportFrom) })
+	per := (len(p.Ends) - first + SeriesMaxPoints - 1) / SeriesMaxPoints // 칸 하나에 묶는 평가 시점 수(올림)
+	for i := range groups {
+		groups[i].Series = &ValueSeries{BucketSeconds: per * int(p.Step/time.Second), Points: []ValuePoint{}}
+	}
+	window := time.Duration(s.WindowSeconds) * time.Second
+	for i := first; i < len(p.Ends); i++ {
+		if (i-first)%64 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		end := p.Ends[i]
+		results := map[string]GroupResult{}
+		reason, isError := failed[i]
+		if !isError {
+			var merged []telemetrystore.MetricBucket
+			for _, sr := range picked {
+				if b, ok := sr.window(end.Add(-window), end); ok {
+					merged = append(merged, b)
+				}
+			}
+			for _, r := range Compute(s, merged).Groups {
+				results[r.Key] = r
+			}
+		}
+		for j := range groups {
+			g := &groups[j]
+			o := Observation{At: end}
+			r, ok := results[g.Key]
+			switch {
+			case isError:
+				o.Error, o.Reason = true, reason
+			case ok:
+				o.Value, o.Requests, o.Partial, o.Reason = r.Value, r.Total, r.Partial, r.Reason
+			case i < firstSeen[g.Key]:
+				o.Reason = metricvalue.ReasonNoData
+			default:
+				o.Reason = ReasonGroupMissing
+			}
+			if (i-first)%per == 0 {
+				g.Series.Points = append(g.Series.Points, ValuePoint{})
+			}
+			g.Series.Points[len(g.Series.Points)-1].add(s.Condition, o)
+		}
+	}
+	return nil
 }
 
 func maxTime(a, b time.Time) time.Time {
@@ -337,6 +431,17 @@ func seriesKey(vs []string) string {
 		b.WriteString(v)
 	}
 	return b.String()
+}
+
+// groupKey는 이 series가 속한 group의 key다(Compute와 같은 규칙. error_ratio의 status는 group이 아니다).
+func (s series) groupKey(spec monitor.Spec) string {
+	labels := map[string]string{}
+	for i, k := range spec.Query.GroupBy {
+		if g := s.buckets[0].Group; i < len(g) {
+			labels[k] = g[i]
+		}
+	}
+	return GroupKey(spec.Query.GroupBy, labels)
 }
 
 func (s series) window(start, end time.Time) (telemetrystore.MetricBucket, bool) {

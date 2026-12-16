@@ -7,9 +7,11 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/polynomeer/montracer/internal/alerting"
 	"github.com/polynomeer/montracer/internal/apierr"
 	"github.com/polynomeer/montracer/internal/authz"
 	"github.com/polynomeer/montracer/internal/controldb"
+	"github.com/polynomeer/montracer/internal/monitor"
 )
 
 // monitor 상태 조회 API (S09, D05 §09, ADR 0054). 읽기 전용이고 monitors.read다.
@@ -51,6 +53,7 @@ type GroupItem struct {
 	LastReason     *string           `json:"last_reason"`
 	UpdatedAt      string            `json:"updated_at"`
 	StateSince     *string           `json:"state_since"`
+	LastRequests   *float64          `json:"last_requests"`
 }
 
 // TransitionItem은 상태 전이 하나다.
@@ -93,6 +96,81 @@ type TimelineItem struct {
 	EvaluationsTruncated   bool               `json:"evaluations_truncated"`
 	TransitionsTruncated   bool               `json:"transitions_truncated"`
 	NotificationsTruncated bool               `json:"notifications_truncated"`
+	Values                 *TimelineValues    `json:"values"`
+}
+
+// TimelineValues는 평가 기록의 값 시계열이다(ADR 0077 §3). 기간 전체를 칸으로 줄인 것이라 evaluations가 잘려도 전체를 담는다.
+type TimelineValues struct {
+	BucketSeconds int                 `json:"bucket_seconds"`
+	Points        []TimelinePointItem `json:"points"`
+	Revisions     []RevisionItem      `json:"revisions"`
+	Unrecorded    []SpanItem          `json:"unrecorded"`
+	Truncated     bool                `json:"truncated"`
+}
+
+// TimelinePointItem은 칸 하나다. labels가 null이면 그 group은 지금 상태가 없다(정의가 바뀌어 새로 시작했다).
+type TimelinePointItem struct {
+	alerting.ValuePoint
+	Revision  int64             `json:"revision"`
+	GroupHash *string           `json:"group_hash"`
+	Labels    map[string]string `json:"labels"`
+}
+
+// RevisionItem은 같은 정의로 평가한 구간이다. operator·threshold가 null이면 저장된 정의를 읽지 못했다.
+type RevisionItem struct {
+	Revision   int64    `json:"revision"`
+	From       string   `json:"from"`
+	To         string   `json:"to"`
+	Operator   *string  `json:"operator"`
+	Threshold  *float64 `json:"threshold"`
+	Comparable bool     `json:"comparable"`
+}
+
+// SpanItem은 시간 구간이다.
+type SpanItem struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// timelineValues는 저장된 평가 값을 시계열로 줄인다. 지금 정의를 읽지 못하면 어느 구간도 지금 값과 비교할 수 없다.
+func timelineValues(v controldb.TimelineValues, from, to time.Time) *TimelineValues {
+	specs := make(map[int64]monitor.Spec, len(v.Specs))
+	for rev, raw := range v.Specs {
+		if s, _, err := monitor.Normalize(raw); err == nil {
+			specs[rev] = s
+		}
+	}
+	rows := make([]alerting.EvaluationValue, 0, len(v.Rows))
+	for _, r := range v.Rows {
+		e := alerting.EvaluationValue{Slot: r.Slot, Revision: r.Revision, Status: r.Status, WindowEnd: r.WindowEnd, ValueGroups: r.ValueGroups,
+			Worst: r.Worst, GroupHash: r.GroupHash, Requests: r.Requests, Partial: r.Partial != nil && *r.Partial}
+		if r.Reason != nil {
+			e.Reason = *r.Reason
+		}
+		rows = append(rows, e)
+	}
+	tl := alerting.ReduceTimeline(rows, specs, specs[v.Current], from, to)
+	out := &TimelineValues{BucketSeconds: tl.BucketSeconds, Truncated: tl.Truncated, Points: make([]TimelinePointItem, 0, len(tl.Points)),
+		Revisions: make([]RevisionItem, 0, len(tl.Revisions)), Unrecorded: make([]SpanItem, 0, len(tl.Unrecorded))}
+	for _, p := range tl.Points {
+		it := TimelinePointItem{ValuePoint: p.ValuePoint, Revision: p.Revision, GroupHash: p.GroupHash}
+		if p.GroupHash != nil {
+			it.Labels = v.Labels[*p.GroupHash]
+		}
+		out.Points = append(out.Points, it)
+	}
+	for _, r := range tl.Revisions {
+		it := RevisionItem{Revision: r.Revision, From: ts(r.From), To: ts(r.To), Comparable: r.Comparable}
+		if r.Condition != nil {
+			op, th := r.Condition.Operator, r.Condition.Threshold
+			it.Operator, it.Threshold = &op, &th
+		}
+		out.Revisions = append(out.Revisions, it)
+	}
+	for _, s := range tl.Unrecorded {
+		out.Unrecorded = append(out.Unrecorded, SpanItem{From: ts(s.From), To: ts(s.To)})
+	}
+	return out
 }
 
 func ts(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -178,7 +256,7 @@ func (h *Handler) monitorGroups(w http.ResponseWriter, r *http.Request, p authz.
 	for _, g := range groups {
 		resp.Data = append(resp.Data, GroupItem{GroupHash: g.GroupHash, Labels: g.Labels, State: g.State, EpisodeID: g.EpisodeID, EpisodeReason: g.EpisodeReason,
 			ViolationSince: tsPtr(g.ViolationSince), NoDataSince: tsPtr(g.NoDataSince), LastWindowEnd: tsPtr(g.LastWindowEnd),
-			LastValue: g.LastValue, LastReason: g.LastReason, UpdatedAt: ts(g.UpdatedAt), StateSince: tsPtr(g.StateSince)})
+			LastValue: g.LastValue, LastReason: g.LastReason, UpdatedAt: ts(g.UpdatedAt), StateSince: tsPtr(g.StateSince), LastRequests: g.LastRequests})
 	}
 	resp.Meta.Meta = newMeta(r)
 	resp.Meta.Truncated = more
@@ -230,7 +308,8 @@ func (h *Handler) monitorTimeline(w http.ResponseWriter, r *http.Request, p auth
 	}
 	item := TimelineItem{From: ts(from), To: ts(to), Evaluations: make([]EvaluationItem, 0, len(tl.Evaluations)),
 		Transitions: make([]TransitionItem, 0, len(tl.Transitions)), Notifications: make([]NotificationItem, 0, len(tl.Notifications)),
-		EvaluationsTruncated: tl.EvaluationsTruncated, TransitionsTruncated: tl.TransitionsTruncated, NotificationsTruncated: tl.NotificationsTruncated}
+		EvaluationsTruncated: tl.EvaluationsTruncated, TransitionsTruncated: tl.TransitionsTruncated, NotificationsTruncated: tl.NotificationsTruncated,
+		Values: timelineValues(tl.Values, from, to)}
 	for _, e := range tl.Evaluations {
 		item.Evaluations = append(item.Evaluations, evaluationItem(e))
 	}
