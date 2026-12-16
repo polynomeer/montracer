@@ -9,7 +9,7 @@
 | `controldb/` | 제어 DB(PostgreSQL) 접근. `WithTenant` 트랜잭션, RLS, key 조회, 과다 권한 계정 기동 거부. 서비스 catalog(목록·단건·이름 풀기·id → 이름). monitor 정의(revision 이력·tombstone·Idempotency-Key). alert-worker 저장소(할 일 찾기 scan 정책, slot lease, 경보 상태·평가 기록·전이 outbox). notification policy·알림 큐(경보와 같은 트랜잭션, delivery scan, lease). dashboard 정의(낙관적 잠금·tombstone·Idempotency-Key). browser session(hash 조회 정책, 사용자 membership 조회 정책, 감사). 멤버·초대(마지막 관리자 잠금, 제거 시 session 폐기, 초대 hash 조회 정책·한 번 수락). key 관리(이름·멱등 발급·조직당 상한, 정지 조직 key 인증 거절) | D02 §11·§17 · ADR 0016, 0038, 0042, 0043, 0049, 0051, 0053, 0057, 0064, 0067, 0069 |
 | `alertworker/` | alert-worker 평가 루프: tick·lease claim·tenant system principal 조회·`alerting.Evaluate`·완료 기록(사건 id 수명). 알림 전송 루프(notifier) | D02 §17 · ADR 0051, 0053 |
 | `notify/` | 경보 webhook의 순수 부분: 서명 secret 생성·AES-GCM 암호화, envelope, HMAC 서명·검증, URL 검증, SSRF를 막는 HTTP client, backoff | D02 §17·§20 · D04 §03 · ADR 0053 |
-| `alerting/` | monitor 평가 의미(순수): window·조회·group 값·판정·상태 머신(alert-worker·dry-run 공유). 24시간 dry-run 계획·1분 bucket 합치기·재평가 | D02 §17·§21 · D05 §09 · ADR 0050, 0052 |
+| `alerting/` | monitor 평가 의미(순수): window·조회·group 값·판정·상태 머신(alert-worker·dry-run 공유). 24시간 dry-run 계획·1분 bucket 합치기·재평가 값 시계열(칸마다 가장 나쁜 값, 평균 아님)·평가 대표·평가 기록 줄이기(ADR 0077). | D02 §17·§21 · D05 §09 · ADR 0050, 0052 |
 | `metricvalue/` | rollup bucket의 연산 값·결측 사유(query-api와 alert-worker 공유) | D02 §10·§13 · ADR 0027, 0050 |
 | `monitor/` | MonitorSpec 검증·정규형(control-api 저장 전 검증, alert-worker 평가가 공유) | D02 §14·§17 · ADR 0049 |
 | `dashboard/` | DashboardSpec 검증·정규형(위젯 query = query-api 구조화 식, `$변수` 참조, 24열 배치·겹침, 최대 50 위젯) | D02 §14 · D05 §11 · ADR 0057 |

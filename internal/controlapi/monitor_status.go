@@ -104,16 +104,17 @@ type TimelineValues struct {
 	BucketSeconds int                 `json:"bucket_seconds"`
 	Points        []TimelinePointItem `json:"points"`
 	Revisions     []RevisionItem      `json:"revisions"`
-	Unrecorded    []SpanItem          `json:"unrecorded"`
 	Truncated     bool                `json:"truncated"`
 }
 
 // TimelinePointItem은 칸 하나다. labels가 null이면 그 group은 지금 상태가 없다(정의가 바뀌어 새로 시작했다).
 type TimelinePointItem struct {
 	alerting.ValuePoint
-	Revision  int64             `json:"revision"`
-	GroupHash *string           `json:"group_hash"`
-	Labels    map[string]string `json:"labels"`
+	Repeated   int               `json:"repeated"`
+	Unrecorded int               `json:"unrecorded"`
+	Revision   int64             `json:"revision"`
+	GroupHash  *string           `json:"group_hash"`
+	Labels     map[string]string `json:"labels"`
 }
 
 // RevisionItem은 같은 정의로 평가한 구간이다. operator·threshold가 null이면 저장된 정의를 읽지 못했다.
@@ -126,12 +127,6 @@ type RevisionItem struct {
 	Comparable bool     `json:"comparable"`
 }
 
-// SpanItem은 시간 구간이다.
-type SpanItem struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-}
-
 // timelineValues는 저장된 평가 값을 시계열로 줄인다. 지금 정의를 읽지 못하면 어느 구간도 지금 값과 비교할 수 없다.
 func timelineValues(v controldb.TimelineValues, from, to time.Time) *TimelineValues {
 	specs := make(map[int64]monitor.Spec, len(v.Specs))
@@ -142,7 +137,7 @@ func timelineValues(v controldb.TimelineValues, from, to time.Time) *TimelineVal
 	}
 	rows := make([]alerting.EvaluationValue, 0, len(v.Rows))
 	for _, r := range v.Rows {
-		e := alerting.EvaluationValue{Slot: r.Slot, Revision: r.Revision, Status: r.Status, WindowEnd: r.WindowEnd, ValueGroups: r.ValueGroups,
+		e := alerting.EvaluationValue{Slot: r.Slot, Revision: r.Revision, Status: r.Status, Repeated: r.Repeated != nil && *r.Repeated, ValueGroups: r.ValueGroups,
 			Worst: r.Worst, GroupHash: r.GroupHash, Requests: r.Requests, Partial: r.Partial != nil && *r.Partial}
 		if r.Reason != nil {
 			e.Reason = *r.Reason
@@ -151,9 +146,9 @@ func timelineValues(v controldb.TimelineValues, from, to time.Time) *TimelineVal
 	}
 	tl := alerting.ReduceTimeline(rows, specs, specs[v.Current], from, to)
 	out := &TimelineValues{BucketSeconds: tl.BucketSeconds, Truncated: tl.Truncated, Points: make([]TimelinePointItem, 0, len(tl.Points)),
-		Revisions: make([]RevisionItem, 0, len(tl.Revisions)), Unrecorded: make([]SpanItem, 0, len(tl.Unrecorded))}
+		Revisions: make([]RevisionItem, 0, len(tl.Revisions))}
 	for _, p := range tl.Points {
-		it := TimelinePointItem{ValuePoint: p.ValuePoint, Revision: p.Revision, GroupHash: p.GroupHash}
+		it := TimelinePointItem{ValuePoint: p.ValuePoint, Repeated: p.Repeated, Unrecorded: p.Unrecorded, Revision: p.Revision, GroupHash: p.GroupHash}
 		if p.GroupHash != nil {
 			it.Labels = v.Labels[*p.GroupHash]
 		}
@@ -166,9 +161,6 @@ func timelineValues(v controldb.TimelineValues, from, to time.Time) *TimelineVal
 			it.Operator, it.Threshold = &op, &th
 		}
 		out.Revisions = append(out.Revisions, it)
-	}
-	for _, s := range tl.Unrecorded {
-		out.Unrecorded = append(out.Unrecorded, SpanItem{From: ts(s.From), To: ts(s.To)})
 	}
 	return out
 }

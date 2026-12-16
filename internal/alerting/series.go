@@ -114,24 +114,32 @@ func (p *ValuePoint) add(c monitor.Condition, o Observation) {
 
 // Representative는 평가 한 번을 대표하는 결과다(monitor_evaluations의 값 열, ADR 0077 §3).
 type Representative struct {
-	ValueGroups int      // 값으로 판정한 group 수
+	ValueGroups int      // 값이 있는 group 수(고를 수 있던 것 중)
 	Worst       *float64 // 조건 방향으로 가장 나쁜 값
 	GroupKey    *string  // 대표 group. 평가하지 못했거나 group이 없으면 nil
 	Requests    *float64 // 대표 group의 요청 수(error_ratio)
 	Partial     bool     // 일부 window만으로 계산한 값
 	Reason      string   // 값 있는 group이 없을 때의 사유
+	Repeated    bool     // 모든 group이 이미 판정한 window였다(상태를 바꾸지 않았다)
 }
 
 // Represent는 평가 결과에서 대표를 고른다. 값이 있으면 가장 나쁜 값의 group, 없으면 noValueBefore가 앞선 group이고
-// 같으면 group key가 앞선 쪽이다(ev.Groups는 key 순서다). monitor 수준 결측·오류는 어느 group의 일도 아니라 사유만 남긴다.
+// 같으면 group key가 앞선 쪽이다(ev.Groups는 key 순서다).
+//
+// 반복은 group마다 다르다: 같은 window를 다시 평가할 때 늦게 도착한 데이터로 처음 나타난 group은 새로 판정되고 경보도 낼 수 있다.
+// 그래서 새로 판정한 group이 하나라도 있으면 그중에서만 고른다(남는 값은 늘 판정에 쓴 값이다). monitor 수준 결측·오류는 어느 group의 일도 아니라 사유만 남긴다.
 func Represent(c monitor.Condition, ev MonitorEval) Representative {
 	if ev.Status != MonitorEvaluated {
 		return Representative{Reason: ev.Reason}
 	}
 	out := Representative{Reason: metricvalue.ReasonNoData}
+	out.Repeated = len(ev.Groups) > 0 && !slices.ContainsFunc(ev.Groups, func(g GroupEval) bool { return !g.Transition.Repeated })
 	var value, none *GroupEval
 	for i := range ev.Groups {
 		g := &ev.Groups[i]
+		if g.Transition.Repeated && !out.Repeated {
+			continue
+		}
 		if g.Value != nil {
 			out.ValueGroups++
 			if value == nil || worse(c, *g.Value, *value.Value) {

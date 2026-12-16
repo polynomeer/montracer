@@ -99,17 +99,20 @@ type EvaluationValues struct {
 	Requests      *float64
 	Partial       bool
 	NoValueReason string
+	Repeated      bool // 모든 group이 이미 판정한 window였다
 }
 
 // evaluationColumns는 이 worker가 쓰는 열 중 나중에 더한 것이다(표 → 열).
 var evaluationColumns = map[string][]string{
-	"monitor_evaluations": {"value_groups", "worst_value", "rep_group_hash", "rep_requests", "worst_partial", "no_value_reason"},
+	"monitor_evaluations": {"value_groups", "worst_value", "rep_group_hash", "rep_requests", "worst_partial", "no_value_reason", "repeated"},
 	"alert_instances":     {"state_since", "last_requests"},
 }
 
 // CheckSchema는 평가 결과를 쓸 열이 있는지 본다(migration이 먼저, ADR 0077 §5). 없으면 오류다.
 // 없는 채로 돌면 lease를 잡은 뒤 완료가 늘 실패해, 같은 slot을 평가할 수 있는 옛 worker까지 막는다.
-func (s *AlertStore) CheckSchema(ctx context.Context) error { return s.checkColumns(ctx, evaluationColumns) }
+func (s *AlertStore) CheckSchema(ctx context.Context) error {
+	return s.checkColumns(ctx, evaluationColumns)
+}
 
 func (s *AlertStore) checkColumns(ctx context.Context, tables map[string][]string) error {
 	return s.db.inTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
@@ -346,10 +349,10 @@ func (s *AlertStore) CompleteEvaluation(ctx context.Context, c Claim, worker str
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO monitor_evaluations (tenant_id, monitor_id, slot_start, revision, status, reason, window_start, window_end, groups, alerting, worker, duration_ms,
-				value_groups, worst_value, rep_group_hash, rep_requests, worst_partial, no_value_reason)
-			VALUES (app_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+				value_groups, worst_value, rep_group_hash, rep_requests, worst_partial, no_value_reason, repeated)
+			VALUES (app_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
 			c.MonitorID, c.Slot, c.Revision, r.Status, reason, r.WindowStart, r.WindowEnd, len(r.Groups), alerting, worker, r.Duration.Milliseconds(),
-			v.ValueGroups, v.Worst, repHash, v.Requests, partial, noValue); err != nil {
+			v.ValueGroups, v.Worst, repHash, v.Requests, partial, noValue, v.Repeated); err != nil {
 			return classify("insert monitor evaluation", err)
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM monitor_evaluations WHERE monitor_id = $1 AND slot_start < $2`, c.MonitorID, c.Slot.Add(-EvaluationRetention)); err != nil {

@@ -70,7 +70,7 @@ func TestMonitorStatusAndTimeline(t *testing.T) {
 		}
 	}
 	if err := s.CompleteEvaluation(ctx, c, "w1", Completion{Status: "evaluated", PolicyID: &np.ID, WindowEnd: &slot,
-		Values: EvaluationValues{ValueGroups: 1, Worst: &worst, GroupKey: &hash, Requests: &requests, Partial: true},
+		Values: EvaluationValues{ValueGroups: 1, Worst: &worst, GroupKey: &hash, Requests: &requests, Partial: true, Repeated: true},
 		Groups: []GroupWrite{openedGroup("0b6c2b4e-6f4f-4a52-9a0f-6f6f2b1f9f31"), nodata}}); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestMonitorStatusAndTimeline(t *testing.T) {
 	}
 	// 평가에 쓴 값·대표 group·요청 수를 그대로 읽는다(ADR 0077)
 	if v := tl.Values; len(v.Rows) != 1 || v.Current != 1 || len(v.Specs) != 1 || *v.Rows[0].ValueGroups != 1 || *v.Rows[0].Worst != 0.42 ||
-		*v.Rows[0].GroupHash != GroupHash(hash) || *v.Rows[0].Requests != 37 || !*v.Rows[0].Partial || v.Rows[0].Reason != nil ||
+		*v.Rows[0].GroupHash != GroupHash(hash) || *v.Rows[0].Requests != 37 || !*v.Rows[0].Partial || !*v.Rows[0].Repeated || v.Rows[0].Reason != nil ||
 		v.Labels[GroupHash(hash)]["service.name"] != "checkout" {
 		t.Errorf("values = %+v", v)
 	}
@@ -122,7 +122,7 @@ func TestMonitorStatusAndTimeline(t *testing.T) {
 		t.Fatal(err)
 	}
 	tl, err = monitors.MonitorTimelineFor(ctx, dev, on, now.Add(-time.Hour), now.Add(time.Minute))
-	if v := tl.Values.Rows; err != nil || len(v) != 3 || v[0].ValueGroups != nil || v[0].Partial != nil || *v[2].ValueGroups != 0 || v[2].Worst != nil ||
+	if v := tl.Values.Rows; err != nil || len(v) != 3 || v[0].ValueGroups != nil || v[0].Partial != nil || v[0].Repeated != nil || *v[2].ValueGroups != 0 || v[2].Worst != nil ||
 		*v[2].Reason != "query_failed" || v[2].Partial != nil {
 		t.Errorf("unrecorded/error rows = %+v %v", v, err)
 	}
