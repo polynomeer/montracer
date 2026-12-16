@@ -63,7 +63,7 @@ dry-run(§2)과 상세 timeline(§3)이 같은 모양을 쓴다.
   - 저장소 조회는 그대로다.
   - 담을 group은 평가가 끝나야 정해진다. 모든 group의 칸을 들고 있으면 series가 많을 때 실행당 수백 MB가 될 수 있다. 그래서 **10개를 고른 뒤 그 group의 series만 다시 합친다.**
   - 합치기는 최악(group이 10개 이하)일 때 두 배다. 상한 1천만 회의 실측이 약 1초이므로(ADR 0052) 10초 제한 안이다. 지금 되는 정의가 `dry_run_too_large`로 바뀌지 않게, 받아들이는 상한은 첫 통과에만 건다.
-  - 응답은 약 400 KB가 늘 수 있다(10 × 288점, 점 하나 약 136 byte). control-api는 응답을 압축하지 않는다. 구현 PR에서 실측한다.
+  - 응답은 최대 약 510 KB가 늘 수 있다(10 × 288점, 자리수가 긴 비율 값으로 실측). control-api는 응답을 압축하지 않는다. 구현 PR에서 실측한다.
 
 ### 3. 평가 기록: 평가마다 대표 하나, timeline의 값 시계열
 
@@ -77,12 +77,14 @@ dry-run(§2)과 상세 timeline(§3)이 같은 모양을 쓴다.
 | `rep_requests` | 대표 group의 요청 수(error_ratio만) |
 | `worst_partial` | 일부 window만으로 계산한 값인지 |
 | `no_value_reason` | 값 있는 group이 없을 때 대표의 사유 |
+| `repeated` | 모든 group이 이미 판정한 window를 다시 평가했는지 |
 
 - 요청 부족은 평가 자체로는 정상 실행이라 지금 기록의 `status`는 `evaluated`, `reason`은 NULL이다. 이 열들이 없으면 요청 부족·요청 0건·group 사라짐이 모두 같은 "값 없음"이 된다.
 - 결측·오류·정의 오류(`invalid_spec`) 평가는 `value_groups = 0`을 쓴다. NULL과 섞지 않는다.
 - **group마다 남기지 않는다.** group 100개·1분 주기면 monitor 하나가 7일에 약 100만 행이다. 제어 DB가 시계열 저장소가 된다(D02 §03). group별 과거 값은 metric 조회(S08)로 본다.
 - 값은 **그 평가에서 계산한 값**이다. 나중에 다시 계산하지 않는다.
-  - 30초 주기는 같은 1분 window를 두 번 평가한다. 두 번째 값은 상태를 바꾸지 않는다(ADR 0050). 늦은 데이터로 값이 달라질 수 있어, 시계열은 `window_end`마다 **처음 값**만 쓴다. 판정에 쓴 값이 그것이다.
+  - 30초 주기는 같은 1분 window를 두 번 평가한다. 이미 판정한 group은 두 번째 값으로 상태를 바꾸지 않는다(ADR 0050). 늦은 데이터로 값이 달라질 수 있어 그 값은 시계열에 쓰지 않는다.
+  - **반복은 group마다 다르다.** 늦은 데이터로 두 번째 평가에 처음 나타난 group은 새로 판정되고 경보도 낼 수 있다. 그래서 새로 판정한 group이 있으면 그중에서 대표를 고르고, 모두 반복일 때만 `repeated`다.
 
 **timeline API(`MonitorTimeline.values`):** 기간 전체를 최대 300칸으로 줄인 값 시계열이다. 평가 목록(`evaluations`)은 바꾸지 않는다.
 
@@ -95,10 +97,10 @@ dry-run(§2)과 상세 timeline(§3)이 같은 모양을 쓴다.
   revisions: [ { revision, from, to, operator, threshold, comparable } ]
   ```
 
-  - `comparable`은 **값의 정의**(kind·metric·aggregation·filter·group_by·window·최소 요청)가 지금과 같은지다. `monitor_revisions`의 저장된 정의로 판단한다.
+  - `comparable`은 **값의 정의**(kind·metric·aggregation·filter·group_by·window·최소 요청·나쁜 방향)가 지금과 같은지다. `monitor_revisions`의 저장된 정의로 판단한다.
   - 같으면 값을 잇고 임계선만 그 구간의 것으로 그린다. 이름이나 알림만 바꿔도 revision이 오르므로, revision이 다르다는 이유만으로 그래프를 비우지 않는다.
   - 다르면 값을 그리지 않고 "이전 정의로 평가"라고 한다. 단위나 대상이 다를 수 있다.
-- `value_groups`가 NULL인 구간은 점 대신 `unrecorded`(구간 목록)로 준다. 화면은 "값 기록 전"이라고 한다.
+- 새로 판정하지 않은 평가도 감추지 않는다. 점마다 `repeated`(다시 평가한 수)·`unrecorded`(값을 기록하지 않는 worker의 평가 수)를 따로 센다. 그것뿐인 칸은 값이 null이고 `reason`이 `repeated_window`·`not_recorded`다(화면: "새 데이터 없음"·"값 기록 전"). 점이 없는 칸만 "평가가 없었다"이다.
 
 **group 표:** `alert_instances.last_requests`를 더한다. `MonitorGroup.last_requests`로 주고 "마지막 값" 옆에 보인다(예: "요청 부족 · 37건, 최소 100").
 
@@ -160,9 +162,9 @@ D02 원본(docx) §11·§17 개정 후보: 평가 기록의 값·요청 수, dry
 ## 결과
 
 - 이점: 임계값을 값의 모양을 보고 고른다. 지난 평가가 왜 그 상태였는지 값과 요청 수로 확인한다.
-- 비용: 평가 행에 열 6개, dry-run 합치기 최대 두 배, 응답 크기 증가, timeline이 기간 전체의 평가 행(최대 20,160)을 읽음
+- 비용: 평가 행에 열 7개, dry-run 합치기 최대 두 배, 응답 크기 증가, timeline이 기간 전체의 평가 행(최대 20,160)을 읽음
 - 영향 받는 계약:
-  - migration(PostgreSQL): `monitor_evaluations` 열 6개, `alert_instances.last_requests`
+  - migration(PostgreSQL): `monitor_evaluations` 열 7개, `alert_instances.last_requests`
   - OpenAPI(모두 선택 필드): `MonitorDryRunGroup`(`series`·`worst_value`), `MonitorTimeline`(`values`), `MonitorGroup`(`last_requests`)
   - dry-run group 순서(ADR 0052 §2)
 - 필요한 시험:
@@ -181,7 +183,7 @@ D02 원본(docx) §11·§17 개정 후보: 평가 기록의 값·요청 수, dry
     - 결측·오류·`invalid_spec`은 0, 옛 worker 행은 NULL
     - `invalid_spec`에서 `last_requests`가 비워짐
   - **timeline:**
-    - 같은 window를 두 번 평가하면 처음 값, 300칸 상한, 30초 주기 24시간이 잘리지 않음
+    - 반복 평가의 값은 쓰지 않음, 반복 중 늦게 나타난 group의 값은 남음, 30초 주기에 거짓 공백 없음, 300칸 상한, 30초 주기 24시간이 잘리지 않음
     - revision: 이름만 바꾼 경우 이어짐, 임계값만 바꾼 경우 구간별 임계선, 값 정의가 바뀐 경우 `comparable: false`
     - 값 기록 전 구간, 목록·단건 응답이 그대로
   - **격리(`tests/isolation`):** monitor groups·timeline의 tenant 경계. 지금은 없어 새로 만든다
@@ -218,3 +220,13 @@ D02 원본(docx) §11·§17 개정 후보: 평가 기록의 값·요청 수, dry
 ## 변경 이력
 
 - 2026-12-16 제안·결정
+- 2026-12-16 (백엔드 구현):
+  - `start`·`end`는 칸의 첫·마지막 평가 시점이다(dry-run은 window 끝, timeline은 slot). 평가가 없던 칸은 점이 없고, 앞 점의 `end`와 다음 점의 `start`가 `bucket_seconds`보다 멀면 그 사이에 평가가 없었다.
+  - `comparable`은 **나쁜 방향**도 본다(`gt`→`lt`면 false). 기록된 값이 반대쪽 끝의 값이라 이어 그리면 안 된다.
+  - 칸은 1분 이상이다(30초 주기는 같은 1분 window를 두 번 평가한다).
+  - migration에 CHECK를 붙이지 않았다. 붙이면 표를 잠근 채 기존 행을 모두 검사한다. `lock_timeout` 5초, 표 순서는 평가 완료와 같다.
+  - timeline은 정의 구간을 최근 50개까지 담고, 넘으면 `truncated: true`다. revision 경계에서 나뉜 칸 때문에 점은 300개보다 조금 많을 수 있다.
+  - 응답 크기 실측: 값 시계열 10 × 288점 512 KB(무작위 자리수의 비율, 요청 수 포함). 점 하나 약 178 byte라 처음 추정(136 byte)보다 크다.
+  - 시간 실측(로컬, 다시 합치기 포함): 합치기 829만 회(24시간 window, series 4개) 0.53초, bucket 20만 개(series 139개) 0.40초. 10초 상한 안이다.
+  - 코드 검토(spec-reviewer): P0 없음. P1 2건([PS-0020](../troubleshooting/PS-0020-repeated-window-evaluation-values.md))과 P2 3건을 반영했다. 그래서 `unrecorded` 구간 목록 대신 점의 수와 사유로 바꾸고 `repeated` 열을 더했다.
+  - DB 통합·격리 시험은 로컬에서 돌리지 못했다. CI가 확인한다.

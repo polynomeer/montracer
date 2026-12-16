@@ -114,7 +114,7 @@
 | trace·log 건수·facet 집계, duration 정렬, 서비스 여러 개 조건 | S04·S08 facet 수, 총 건수, 히스토그램 | F04 — [ADR 0074](../adr/0074-query-aggregate.md) — 백엔드·화면 완료(S04 총 수·root 서비스·오류 건수·시작 시각 분포, S08 총 수·서비스·심각도 건수·심각도 분포, 서비스 여러 개 URL 조건 `root`·`service`). 버전·Pod facet은 resource 속성 저장과 함께, duration 정렬은 남음(ADR 0043 재검토 조건) |
 | resource 속성 저장(`service.version`, `k8s.pod.name`) | 버전·Pod facet, 서비스 버전·인스턴스 | F01·F03 — [ADR 0075](../adr/0075-resource-attribute-columns.md)(열 4개·filter·facet). 백엔드·화면 완료(S08 버전·Pod facet·log 상세 Resource, S04 Root 버전 facet). S04 span 단계 버전·pod 조건, S02 instances 탭(F03)은 남음. 버전별 RED(S02 deployments)는 metric resource로 따로 |
 | 배포 이벤트 조회 | 배포 표시선·배너, 변경 목록 | F03(UC02) — 명세 확인: D02 §14 `POST /deployments`, D03 §01 저장 범위, D04 §01 Operator. [ADR 0076](../adr/0076-deployment-events.md)(저장·쓰기·조회). 백엔드·화면 완료(S02 배포 탭, RED 표시선, 전후 보기). "최근 배포" 배너, version별 RED, 자동 감지는 남음 |
-| dry-run 값 시계열, 평가 값·요청 수 | S09 그래프·평가 행 | F06 — [ADR 0077](../adr/0077-monitor-evaluation-values.md). 백엔드·화면은 다음 |
+| dry-run 값 시계열, 평가 값·요청 수 | S09 그래프·평가 행 | F06 — [ADR 0077](../adr/0077-monitor-evaluation-values.md). 백엔드 완료(dry-run `series`, timeline `values`, group `last_requests`). 화면은 다음 |
 | exemplar, metric 설명·bucket | S08 Metrics | F03·F04 |
 | 수집 공백 구간·지연 | S08 Logs 공백 행·배너 | F01 품질 |
 | SLO·사건·확인·mute·escalation, Slack·PagerDuty | S01 SLO 표, S09 timeline, S10 예산 | F11 (G1) |
