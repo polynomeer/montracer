@@ -28,7 +28,7 @@ D02 §01은 "구현 시작 시 지원 중인 안정 버전을 선정하고 이�
 | TypeScript | 7.0.2 | `apps/web`·`packages/design-tokens` devDependencies, `pnpm-lock.yaml` (2026-10-07 추가, ADR 0041) |
 | React · React DOM | 19.3.0 | `apps/web` dependencies (2026-10-07 추가, ADR 0041) |
 | React Router | 8.5.1 | `apps/web` dependencies (2026-10-07 추가, ADR 0041) |
-| Vite · @vitejs/plugin-react | 8.3.3 · 6.1.2 | `apps/web` devDependencies (2026-10-07 추가, ADR 0041) |
+| Vite · @vitejs/plugin-react | 8.3.7 · 6.1.2 | `apps/web` devDependencies (2026-10-07 추가, ADR 0041) |
 | Vitest · jsdom · Testing Library(react · user-event) | 5.0.3 · 30.1.2 · 16.3.3 · 14.6.7 | `apps/web` devDependencies (2026-10-07 추가, ADR 0041) |
 | @types/react · @types/react-dom · @types/node | 19.3.0 · 19.3.0 · 24.19.1 | devDependencies. `@types/node`는 런타임 Node 24에 맞춘다 (2026-10-07 추가, ADR 0041) |
 | openapi-typescript · TypeScript(생성 전용) | 7.13.0 · 5.9.3 | `packages/query-schema` devDependencies — 원천에서 API 타입 생성. TypeScript 7에는 compiler JS API가 없어 생성기만 5.9를 쓴다 (2026-10-19 추가, ADR 0061) |
@@ -80,3 +80,6 @@ D02 §01은 "구현 시작 시 지원 중인 안정 버전을 선정하고 이�
   - Go toolchain go1.26.10 → go1.26.12(net/http·mime/multipart), `golang.org/x/net` v0.60.0 → v0.64.0, `github.com/go-jose/go-jose/v4` v4.1.4 → v4.1.6, 간접 의존 `klauspost/compress` v1.20.0 → v1.20.2·`andybalholm/brotli` v1.2.3 → v1.2.7. x/sync·x/sys·x/text가 따라 올라갔다. `govulncheck`(v1.8.0)가 호출 경로가 있는 취약점 11건을 보고했다(GO-2026-6810·6812·6813·6859·6865·6888·7037·7039·7049·7051·7052).
   - React Router 8.4.0 → 8.5.1. `pnpm audit`가 high 2건을 보고했다(GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj).
   - 업그레이드 뒤 govulncheck 호출 경로 0건, audit high 0건(low 2·moderate 2는 기준 아래라 남음), `go vet`·`go test`·web 시험 493개 통과.
+- 2026-12-22: 새로 공지된 취약점으로 js job이 실패해 patch를 올렸다(PR polynomeer/montracer#99에서 발견). 둘 다 개발·build·시험 도구(devDependencies)이고 화면의 실행 의존성이 아니다.
+  - Vite 8.3.3 → 8.3.7. critical 1건(GHSA-p4f5-76q4-ffq7, 네트워크에 연 개발 서버의 원격 코드 실행).
+  - 간접 의존 parse5 8.0.1 → 8.1.1(jsdom이 허용하는 범위, lockfile만). high 1건(GHSA-wp8c-jm64-5g84).
